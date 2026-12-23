@@ -82,6 +82,16 @@ class T(unittest.TestCase):
         self.assertEqual(hn.norm_name("notes"), "notes.lan")
         self.assertIsNone(hn.OPEN_PORTS)
 
+    def test_local_ips(self):
+        out = ("1: lo    inet 127.0.0.1/8 scope host lo\n"
+               "2: eno1    inet6 fe80::1/64 scope link\n"
+               "2: eno1    inet6 fd00::5/64 scope global\n"
+               "2: eno1    inet 192.168.1.5/24 brd 192.168.1.255 scope global eno1\n")
+        real = hn.subprocess.run
+        self.addCleanup(setattr, hn.subprocess, "run", real)
+        hn.subprocess.run = lambda *a, **k: hn.subprocess.CompletedProcess(a, 0, out, "")
+        self.assertEqual(hn.local_ips(), ["192.168.1.5", "fd00::5"])
+
 
 if __name__ == "__main__":
     unittest.main()

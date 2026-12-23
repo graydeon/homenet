@@ -256,7 +256,11 @@ def cmd_check(a):
 
 
 def local_ips():
-    return subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+    # `ip` instead of `hostname -I`: not every hostname has -I (Arch's does not)
+    out = subprocess.run(["ip", "-o", "addr", "show"], capture_output=True, text=True).stdout
+    addrs = [(f[2], f[3].split("/")[0]) for f in map(str.split, out.splitlines())
+             if len(f) > 3 and f[1] != "lo" and not f[3].startswith("fe80:")]
+    return [a for fam, a in addrs if fam == "inet"] + [a for fam, a in addrs if fam == "inet6"]
 
 
 def used_ports(sites):
