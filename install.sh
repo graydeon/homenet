@@ -25,7 +25,7 @@ fi
 
 case ":$PATH:" in
     *":$HOME/.local/bin:"*) ;;
-    *) echo "note: ~/.local/bin is not on PATH; add this line to ~/.profile:"
+    *) echo "note: ~/.local/bin is not on PATH. Run this line now, and add it to ~/.profile for later:"
        echo '  export PATH="$HOME/.local/bin:$PATH"' ;;
 esac
 
