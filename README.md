@@ -51,7 +51,7 @@ Measured: `homenet init` took a fresh Debian box to a working setup in 1m03.8s; 
 - Pi-hole v6 (homenet edits `dns.hosts` through `pihole-FTL --config`).
 - Caddy, either installed on the host or in Docker with the Caddyfile bind-mounted at `/etc/caddy/Caddyfile`. homenet writes sites with `tls internal`. It has to be running. A Caddy on the host that systemd does not start directly also needs `bash` there.
 - SSH key access as root to the Pi-hole and Caddy hosts, or run homenet as root on the machine that has them.
-- On the machine running homenet: Python 3.11+, `dig` and `curl`.
+- On the machine running homenet: Python 3.11+, `dig` and `curl` (Debian/Ubuntu: `apt install python3 dnsutils curl`).
 
 Don't have Pi-hole or Caddy yet? `homenet init` can install them on a Debian host (it asks first). The check also accepts Ubuntu and other Debian derivatives, but only Debian 13 was tested.
 
@@ -66,7 +66,11 @@ From a clone: `git clone https://github.com/graydeon/homenet && cd homenet && ./
 
 Manual install: `install -m 755 homenet ~/.local/bin/homenet` (any directory on PATH works), then `homenet init`.
 
-`init` asks where Pi-hole and Caddy live and how to reach them, checks that both answer, offers to install whichever is missing, and writes `~/.config/homenet/config.toml`. To write the config by hand instead, start from [config.example.toml](config.example.toml):
+`init` asks where Pi-hole and Caddy live and how to reach them, checks that both answer, offers to install whichever is missing, and writes `~/.config/homenet/config.toml`. To put both on one new Debian box, run it there as root and press Enter at every question, then answer `y` to the two installs.
+
+If `init` installs Pi-hole, it uses the installer from `install.pi-hole.net` and prints the admin page's address and password once; `pihole setpassword` on that host changes it. **homenet v0.2.1 and older set no password**, so anyone on your network could change that Pi-hole's settings: if one of those installed yours, run `pihole setpassword` there now.
+
+To write the config by hand instead, start from [config.example.toml](config.example.toml):
 
 ```toml
 domain = "home.arpa"
@@ -86,7 +90,12 @@ caddyfile = "/etc/caddy/Caddyfile"
 
 `domain` is your choice: `home.arpa` (reserved for home networks by RFC 8375, the default), `internal`, `lan`, anything that is valid DNS. Avoid `.local`: it belongs to mDNS and tends to break. `run` is the command that gives a root shell on that host, for example `ssh root@pve pct exec 100 --` for a Proxmox container, or empty for the local machine.
 
-After setup, point your router's DHCP DNS setting at the Pi-hole so clients resolve the names.
+## Open it in a browser
+
+`homenet add` checks the name by asking the Pi-hole directly. Your devices need two more things, once:
+
+1. **Use the Pi-hole for DNS.** Point your router's DHCP DNS setting at the Pi-hole, or set the DNS server on one device to try it. Until then the browser says the name does not exist.
+2. **Trust Caddy's certificate authority.** Copy `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt` (in Docker: `/data/caddy/pki/authorities/local/root.crt`) from the Caddy host and add it to the device's trusted certificates. The file appears after the first `add`. Until then the browser shows a certificate warning, and homenet's own check says `tls untrusted CA on this client`, which is not a failure.
 
 ## Commands
 
@@ -111,8 +120,6 @@ Bind your app to `0.0.0.0` or the default host's LAN address, not `127.0.0.1`, s
 - `{$VAR}`: a Caddy on the host started with `--envfile` is refused if the Caddyfile uses `{$VAR}` or `import`, since `caddy reload` cannot read that file; use `EnvironmentFile=` in the unit. In imported files a missing variable is not noticed. In Docker, set variables on the container (`-e`, `--env-file`): ones set by an entrypoint script or `--envfile` are not seen.
 - `init` installs only on Debian-family systems; only Debian 13 was tested. Caddy in Docker must already be running.
 - Tested with Caddy in Docker inside a Proxmox container reached via `ssh ... pct exec`, and with Debian's Caddy package plus Pi-hole v6 on Debian 13 (installed by hand and by `init`), reached locally and over `ssh root@`.
-
-To get the green padlock, trust Caddy's internal root CA on each client: copy `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt` (in Docker: `/data/caddy/pki/authorities/local/root.crt`) from the Caddy host and add it to the device's trusted certificates.
 
 Tests: `python3 -m unittest test_homenet` (offline, with fake Pi-hole and Caddy commands).
 
