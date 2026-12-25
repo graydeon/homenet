@@ -122,7 +122,8 @@ LAB = {"default_host": "192.0.2.10", "app_ports": [8000, 8099],
 FAKES = {
     # logs every call; `reload` fails while the file reload-fails exists and the Caddyfile has the new site
     "caddy": """echo "caddy $1" >> "$LAB/calls"
-if [ "$1" = validate ]; then cat >/dev/null; [ ! -e "$LAB/validate-fails" ]; exit; fi
+echo "$1 $BACKEND" >> "$LAB/seen"
+if [ "$1" = validate ]; then cat >/dev/null; [ -e "$LAB/validate-fails" ] || exit 0; echo "bad upstream $BACKEND" >&2; exit 1; fi
 ! { [ -e "$LAB/reload-fails" ] && grep -q notes "$LAB/Caddyfile"; }""",
     "pihole-FTL": """if [ $# -eq 2 ]; then cat "$LAB/hosts"; exit; fi
 echo "pihole write" >> "$LAB/calls"
@@ -135,6 +136,18 @@ grep -q "$6" "$LAB/hosts" && echo 192.0.2.3; true""",
     # someone else edits the Caddyfile while we check health, if asked to
     "curl": """[ -e "$LAB/edit" ] && cat "$LAB/edit" >> "$LAB/Caddyfile"
 cat "$LAB/code" """,
+    # caddy.service exists, with pid 77, while the file unit does; it holds the unit's properties
+    "systemctl": """[ -e "$LAB/unit" ] || exit 1
+case "$*" in *MainPID*) echo 77;; *ExecStart*) cat "$LAB/execstart";; *) cat "$LAB/unit";; esac""",
+    # like the real one: starts from an empty environment, and later properties win
+    "systemd-run": """env="LAB=$LAB PATH=$PATH"
+while :; do case $1 in
+  --property=Environment=*) env="$env ${1#*=*=}";;
+  --property=EnvironmentFile=-*) ;;
+  --property=EnvironmentFile=*) env="$env $(cat "${1#*=*=}")" || exit 1;;
+  --*) ;;
+  *) exec env -i $env "$@";;
+esac; shift; done""",
     "sleep": ":",
     "flock": ":",
 }
@@ -157,16 +170,39 @@ class AddRm(unittest.TestCase):
         env = mock.patch.dict(os.environ, LAB=str(lab), PATH=f"{lab}/bin:{os.environ['PATH']}")
         env.start()
         self.addCleanup(env.stop)
+        self.start_caddy("BACKEND=from-process")
         for script in ("CADDY_APPLY", "DNS_APPLY", "DNS_READ"):
             text = getattr(hn, script)
             for real, fake in (("/root/homenet-backups", "backups"), ("/run/homenet.lock", "lock"),
-                               ("/etc/pihole/pihole.toml", "pihole.toml"), ("/etc/dnsmasq.d", "dnsmasq.d")):
-                text = text.replace(real, str(lab / fake))
+                               ("/etc/pihole/pihole.toml", "pihole.toml"), ("/etc/dnsmasq.d", "dnsmasq.d"), ("/proc/", "proc/")):
+                text = text.replace(real, f"{lab}/{fake}")
             self.patch(hn, script, text)
         cfg = {**LAB, "caddy": {**LAB["caddy"], "caddyfile": str(self.caddyfile)}}
         for g in ("ZONE", "DEFAULT_HOST", "APP_PORTS", "OPEN_PORTS", "PIHOLE", "CADDY"):
             self.patch(hn, g, getattr(hn, g))
         self.patch(hn, "load_config", lambda: hn.configure(cfg))  # never the real config
+
+    def start_caddy(self, *env, args=(), pid=77, group="session-1.scope"):
+        """A running Caddy, as /proc shows it."""
+        p = self.lab / "proc" / str(pid)
+        for d in (p, self.lab / "proc/self"):
+            (d / "ns").mkdir(parents=True, exist_ok=True)
+            (d / "ns/pid").unlink(missing_ok=True)
+            (d / "ns/pid").symlink_to("pid:[1]")
+        (p / "comm").write_text("caddy\n")
+        (p / "cmdline").write_text("\0".join(["caddy", "run", *args, ""]))
+        (p / "environ").write_text("\0".join([f"LAB={self.lab}", f"PATH={self.lab}/bin:{os.environ['PATH']}", *env, ""]))
+        (p / "status").write_text(f"Name:\tcaddy\nUid:\t{os.getuid()}\t0\t0\t0\nGid:\t{os.getgid()}\t0\t0\t0\n")
+        (p / "cgroup").write_text(f"0::/system.slice/{group}\n")
+
+    def start_unit(self, props, start="/usr/bin/caddy"):
+        self.start_caddy("BACKEND=from-process", group="caddy.service")
+        self.set("unit", props)
+        self.set("execstart", f"{{ path={start} ; argv[]={start} run ; ignore_errors=no }}\n")
+
+    def seen(self):
+        """What each caddy command found in $BACKEND."""
+        return (self.lab / "seen").read_text().splitlines()
 
     def patch(self, obj, name, value):
         p = mock.patch.object(obj, name, value)
@@ -311,6 +347,71 @@ class AddRm(unittest.TestCase):
         (self.lab / "dns-write-once").unlink()
         self.assertEqual(self.run_cli("rm", "notes")[0], 0)
         self.assertNotIn("notes", "".join(self.state()))
+
+    # caddy fills in {$VAR} from the environment of the `caddy` command, so that has to be the server's
+
+    def test_add_rm_and_rollback_use_the_environment_of_the_process(self):
+        self.run_cli("add", "notes", "8080")
+        self.run_cli("rm", "notes")
+        self.set("code", "502")
+        self.assert_rolled_back(self.state(), 3)
+        self.assertEqual(self.seen(), ["validate from-process", "reload from-process"] * 4)
+
+    def test_failed_reload_is_undone_with_the_same_environment(self):
+        self.set("reload-fails")
+        self.assert_rolled_back(self.state(), 1)
+        self.assertEqual(self.seen(), ["validate from-process"] + ["reload from-process"] * 2)
+
+    def test_unit_environment_as_systemd_would_build_it(self):
+        self.set("env1", "BACKEND=old")
+        self.set("env2", "BACKEND=from-file")
+        self.start_unit(f"User=caddy\nGroup=\nEnvironment=BACKEND=from-unit\nEnvironmentFiles={self.lab}/env1 (ignore_errors=no)\n"
+                        f"EnvironmentFiles={self.lab}/env2 (ignore_errors=no)\nEnvironmentFiles=/nonexistent (ignore_errors=yes)\n")
+        self.assertEqual(self.run_cli("add", "notes", "8080")[0], 0)
+        self.assertEqual(self.seen(), ["validate from-file", "reload from-file"])
+
+    def test_unit_that_starts_caddy_through_a_wrapper(self):
+        self.start_unit("Environment=BACKEND=from-unit\n", start="/usr/bin/env")
+        self.assertEqual(self.run_cli("add", "notes", "8080")[0], 0)
+        self.assertEqual(self.seen(), ["validate from-process", "reload from-process"])
+
+    def assert_refused(self, why):
+        err = self.assert_rolled_back(self.state(), 1)
+        self.assertIn(why, err)
+        self.assertEqual(self.calls(), [])  # caddy and Pi-hole never touched
+        return err
+
+    def test_refuses_without_the_right_environment(self):
+        site = "\nx.home.arpa {\n\treverse_proxy {$BACKEND} {$OTHER:1.2.3.4} # {$NOT_USED}\n}\n"
+        self.caddyfile.write_text(CADDY + site)
+        self.start_caddy("SECRET=hunter22")
+        self.assertNotIn("hunter22", self.assert_refused("not in the environment of the running Caddy: BACKEND."))
+        self.start_caddy("BACKEND=x", args=("--envfile", "/etc/caddy/env"))
+        self.assert_refused("started with --envfile")
+        self.start_unit("EnvironmentFiles=/nonexistent (ignore_errors=no)\n")
+        self.assert_refused("could not run a command with the environment of caddy.service")
+        (self.lab / "unit").unlink()
+        self.start_caddy("BACKEND=x", pid=78)
+        self.assert_refused("more than one Caddy")
+        for pid in ("77", "78"):
+            (self.lab / "proc" / pid / "comm").write_text("bash\n")
+        self.assert_refused("Caddy is not running")
+
+    def test_envfile_is_fine_when_the_caddyfile_uses_no_variables(self):
+        self.start_caddy(args=("--envfile=/etc/caddy/env",))
+        self.assertEqual(self.run_cli("add", "notes", "8080")[0], 0)
+
+    def test_validate_errors_do_not_print_values(self):
+        self.set("validate-fails")
+        self.assertIn("bad upstream {$BACKEND}", self.assert_rolled_back(self.state(), 1))
+
+    def test_docker_runs_caddy_in_the_container(self):
+        (self.lab / "bin/docker").write_text('#!/bin/sh\nshift 3; BACKEND=from-container exec "$@"\n')
+        (self.lab / "bin/docker").chmod(0o755)
+        load = hn.load_config
+        self.patch(hn, "load_config", lambda: (load(), hn.CADDY.update(docker="caddy"))[0])
+        self.assertEqual(self.run_cli("add", "notes", "8080")[0], 0)
+        self.assertEqual(self.seen(), ["validate from-container", "reload from-container"])
 
 
 if __name__ == "__main__":

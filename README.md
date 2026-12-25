@@ -39,6 +39,7 @@ The `192.0.2.x` addresses here are documentation placeholders (RFC 5737). Use yo
 - Rollback takes back only what this `add` changed. A failed `--replace` returns to the old backend, a re-run that changed nothing removes nothing, and edits others made in the meantime are kept. If the rollback itself cannot finish (a host went away), it prints `ROLLBACK INCOMPLETE` and what to run.
 - Compare-and-set: every write checks the Caddyfile or `dns.hosts` is still what homenet read, under a lock, and retries if someone else changed it.
 - Caddy validates the new Caddyfile before it is written.
+- `{$VAR}` in your Caddyfile keeps its value: homenet validates and reloads as the Caddy service's user and with its environment (`Environment=` and `EnvironmentFile=`, drop-ins included), or with the running process's environment if Caddy was started another way. If a variable is missing there, it refuses and writes nothing. Values are never printed.
 - Each write keeps a timestamped backup in `/root/homenet-backups/` on that host; the last 30 are kept.
 - Ownership markers: homenet only changes or removes sites between its own `# homenet:begin/end NAME` comments, and refuses names that exist anywhere else.
 - Re-running `add` or `rm` changes nothing when the state is already right. `rm` does not roll back: if it stops halfway, run it again.
@@ -48,7 +49,7 @@ Measured: `homenet init` took a fresh Debian box to a working setup in 1m03.8s; 
 ## Requirements
 
 - Pi-hole v6 (homenet edits `dns.hosts` through `pihole-FTL --config`).
-- Caddy, either installed on the host or in Docker with the Caddyfile bind-mounted at `/etc/caddy/Caddyfile`. homenet writes sites with `tls internal`.
+- Caddy, either installed on the host or in Docker with the Caddyfile bind-mounted at `/etc/caddy/Caddyfile`. homenet writes sites with `tls internal`. It has to be running. A Caddy on the host that systemd does not start directly also needs `bash` there.
 - SSH key access as root to the Pi-hole and Caddy hosts, or run homenet as root on the machine that has them.
 - On the machine running homenet: Python 3.11+, `dig` and `curl`.
 
@@ -107,6 +108,7 @@ Bind your app to `0.0.0.0` or the default host's LAN address, not `127.0.0.1`, s
 
 - `list` sees Pi-hole `dns.hosts`, `/etc/dnsmasq.d/*.conf` and the Caddyfile's sites. A name defined anywhere else is invisible to it.
 - One Pi-hole and one Caddy. Backends are IPv4 `ip:port`.
+- `{$VAR}`: a Caddy on the host started with `--envfile` is refused if the Caddyfile uses `{$VAR}` or `import`, since `caddy reload` cannot read that file; use `EnvironmentFile=` in the unit. In imported files a missing variable is not noticed. In Docker, set variables on the container (`-e`, `--env-file`): ones set by an entrypoint script or `--envfile` are not seen.
 - `init` installs only on Debian-family systems; only Debian 13 was tested. Caddy in Docker must already be running.
 - Tested with Caddy in Docker inside a Proxmox container reached via `ssh ... pct exec`, and with Debian's Caddy package plus Pi-hole v6 on Debian 13 (installed by hand and by `init`), reached locally and over `ssh root@`.
 

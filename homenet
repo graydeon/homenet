@@ -30,20 +30,92 @@ LOCKED = 'exec 9>/run/homenet.lock; flock -w 60 9 || { echo "lock busy" >&2; exi
 BACKUP = ('mkdir -p /root/homenet-backups && cp -p "$F" "/root/homenet-backups/$(basename "$F").$(date -u +%Y%m%dT%H%M%SZ)"\n'
           'ls -1t /root/homenet-backups/"$(basename "$F")".* | tail -n +31 | xargs -r rm -f\n')
 
-# $1 Caddyfile, $2 Docker container or empty, $3 sha256 of the file we read, $4 new contents
-CADDY_APPLY = 'set -e\nF=$1\n' + LOCKED + r'''
-C=$2; if [ -n "$C" ]; then caddy() { docker exec -i "$C" caddy "$@"; }; conf=/etc/caddy/Caddyfile; else conf=$F; fi
+# `caddy validate` and `caddy reload` fill in {$VAR} from their own environment, not the server's, so they must run
+# with the environment Caddy has. This defines in_env, which runs a command that way. No value is ever printed.
+CADDY_ENV = r'''
+refuse() { echo "$1; Caddyfile not changed" >&2; exit 1; }
+if [ -n "$C" ]; then
+  in_env() { docker exec -i "$C" "$@"; }; bin=caddy; conf=/etc/caddy/Caddyfile
+else
+  bin=$(command -v caddy) || refuse "caddy is not on PATH"
+  conf=$F; pids=; pid=; unit=
+  for p in /proc/[0-9]*; do  # same pid namespace: not a Caddy inside a container
+    [ "$(cat "$p/comm" 2>/dev/null)" = caddy ] && [ "$(readlink "$p/ns/pid")" = "$(readlink /proc/self/ns/pid)" ] || continue
+    pids="$pids ${p##*/}"
+    [ "$(systemctl show -p MainPID --value caddy.service 2>/dev/null)" != "${p##*/}" ] || pid=${p##*/}
+  done
+  if [ -z "$pid" ]; then
+    set -- $pids
+    [ $# -gt 0 ] || refuse "Caddy is not running"
+    [ $# -eq 1 ] || refuse "more than one Caddy is running and none is caddy.service"
+    pid=$1
+  fi
+  # Neither this process's environment nor `caddy reload` knows what --envfile added.
+  if tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Eq '^--?envfile(=|$)' && grep -Eq '\{\$|^[[:space:]]*import[[:space:]]' "$new"; then
+    refuse "Caddy was started with --envfile, which caddy reload cannot use; set the variables in Caddy's environment instead (systemd: EnvironmentFile=)"
+  fi
+  u=$(sed -n 's|.*/\([^/]*\.service\)$|\1|p' "/proc/$pid/cgroup" | head -n 1)
+  if [ -n "$u" ] && [ "$(systemctl show -p MainPID --value "$u" 2>/dev/null)" = "$pid" ]; then
+    case $(systemctl show -p ExecStart --value "$u") in "{ path="*"/caddy ; "*) unit=$u;; esac
+  fi
+  if [ -n "$unit" ]; then
+    # As systemd's own reload: the unit's user, and its EnvironmentFile as it is on disk now.
+    # systemctl quotes Environment for a shell, so \$ and \` (and $'..') are undone for systemd-run.
+    # tac: in_env puts each one in front of the last, and the order of the files matters.
+    props=$(systemctl show "$unit" -p User -p Group -p SupplementaryGroups -p Environment -p PassEnvironment \
+        -p UnsetEnvironment -p EnvironmentFiles | sed -e '/^[A-Za-z]*=$/d' -e '/^Environment=/s/\\\([$`]\)/\1/g' -e "/^Environment=/s/\([= ]\)\\$'/\1'/g" \
+        -e 's/^EnvironmentFiles=\(.*\) (ignore_errors=yes)$/EnvironmentFile=-\1/' \
+        -e 's/^EnvironmentFiles=\(.*\) (ignore_errors=no)$/EnvironmentFile=\1/' | tac)
+    in_env() {
+      while IFS= read -r p; do [ -z "$p" ] || set -- "--property=$p" "$@"; done <<EOF
+$props
+EOF
+      systemd-run --quiet --collect --wait --pipe "$@"
+    }
+  else
+    # Started by hand, or by a wrapper: copy the environment and user of the process itself.
+    # bash reads it, so that no value shows up in a command line.
+    ids() { sed -n "s/^$1:[[:space:]]*\([0-9]*\).*/\1/p" "/proc/$pid/status"; }
+    uid=$(ids Uid); gid=$(ids Gid); drop=
+    [ "$uid" = "$(id -u)" ] || drop="setpriv --reuid=$uid --regid=$gid --init-groups"
+    command -v bash >/dev/null || refuse "bash is needed to read the environment of the running Caddy"
+    in_env() {
+      env -i "$(command -v bash)" -c 'exec 3< "$1" || exit 1; shift
+        while IFS= read -r -d "" kv <&3; do export "$kv"; done 2>/dev/null; exec 3<&-; exec "$@"' bash "/proc/$pid/environ" $drop "$@"
+    }
+  fi
+  unset_vars=$(in_env /bin/sh -c 'for v; do printenv "$v" >/dev/null || echo "$v"; done' sh $VARS </dev/null 2>/dev/null) \
+    || refuse "could not run a command with the environment of ${unit:-the running Caddy}"
+  [ -z "$unset_vars" ] || refuse "the Caddyfile uses {\$VAR} for variables that are not in the environment of ${unit:-the running Caddy}: $(echo $unset_vars). Set them there, or write {\$VAR:} if empty is right"
+fi
+'''
+
+# Caddy's errors quote the filled-in line, so put {$NAME} back for every environment value of 4 or more characters.
+REDACT = r'''
+BEGIN { for (k in ENVIRON) if (k !~ /^(USER|LOGNAME|HOME|PATH|SHELL)$/) { m = split(ENVIRON[k], part, "\n")
+  for (i = 1; i <= m; i++) if (length(part[i]) > 3) { v[++n] = part[i]; name[n] = k; if (length(part[i]) > max) max = length(part[i]) } } }
+{ for (len = max; len > 3; len--) for (i = 1; i <= n; i++) if (length(v[i]) == len) {
+    out = ""; while (at = index($0, v[i])) { out = out substr($0, 1, at - 1) "{$" name[i] "}"; $0 = substr($0, at + len) }
+    $0 = out $0 }
+  print }
+'''
+
+# $1 Caddyfile, $2 Docker container or empty, $3 sha256 of the file we read, $4 new contents, $5 names of its {$VAR}s
+CADDY_APPLY = 'set -e\nF=$1; C=$2; sha=$3; VARS=$5\nREDACT=' + shlex.quote(REDACT) + '\n' + LOCKED + r'''
 new=$(mktemp); prev=$(mktemp); trap 'rm -f "$new" "$new.err" "$prev"' EXIT; printf %s "$4" > "$new"
-[ "$(sha256sum < "$F" | cut -d' ' -f1)" = "$3" ] || { echo "Caddyfile changed underneath us" >&2; exit 75; }
-caddy validate --adapter caddyfile --config /dev/stdin < "$new" >/dev/null 2>"$new.err" \
-  || { grep -v '"level":"info"\|"level":"warn"' "$new.err" >&2; exit 65; }
+[ "$(sha256sum < "$F" | cut -d' ' -f1)" = "$sha" ] || { echo "Caddyfile changed underneath us" >&2; exit 75; }
+''' + CADDY_ENV + r'''
+# "-", not /dev/stdin: Caddy's user may not reopen a pipe or file that belongs to root
+in_env "$bin" validate --adapter caddyfile --config - < "$new" >/dev/null 2>"$new.err" \
+  || { grep -v '"level":"info"\|"level":"warn"' "$new.err" | in_env awk "$REDACT" >&2 \
+       || echo "caddy validate failed; its output is held back, as it may quote environment values" >&2; exit 65; }
 ''' + BACKUP + r'''
+reload() { in_env "$bin" reload --config "$conf" </dev/null >/dev/null 2>&1; }
 cat "$F" > "$prev"
 # in place: a container may bind-mount this inode
-if ! { cat "$new" > "$F" && caddy reload --config "$conf" </dev/null >/dev/null 2>&1; }; then
+if ! { cat "$new" > "$F" && reload; }; then
   cat "$prev" > "$F" || { echo "could not restore $F; copy it back from /root/homenet-backups" >&2; exit 1; }
-  caddy reload --config "$conf" </dev/null >/dev/null 2>&1 \
-    || { echo "caddy reload failed; previous Caddyfile restored, but reloading that failed too: check Caddy" >&2; exit 1; }
+  reload || { echo "caddy reload failed; previous Caddyfile restored, but reloading that failed too: check Caddy" >&2; exit 1; }
   echo "caddy reload failed; previous Caddyfile restored" >&2; exit 1
 fi
 '''
@@ -287,7 +359,9 @@ def cmd_port(a):
 
 def apply_caddy(old, new):
     sha = hashlib.sha256(old.encode()).hexdigest()
-    sh_ok(CADDY, CADDY_APPLY, CADDY["caddyfile"], CADDY.get("docker", ""), sha, new)
+    code = re.sub(r"(^|\s)#.*", r"\1", new, flags=re.M)
+    names = sorted(set(re.findall(r"\{\$(\w+)\}", code, re.A)))  # {$VAR:default} is fine unset
+    sh_ok(CADDY, CADDY_APPLY, CADDY["caddyfile"], CADDY.get("docker", ""), sha, new, " ".join(names))
 
 
 def apply_dns(hosts, new_hosts):
