@@ -517,6 +517,13 @@ class AddRm(unittest.TestCase):
         late[0].join()
         self.assertEqual(self.state(), before)
 
+    def test_port_skips_every_port_in_the_caddyfile(self):
+        self.patch(hn, "local_ips", lambda: [])
+        self.caddyfile.write_text("a.home.arpa {\n\thandle /api/* {\n\t\treverse_proxy 192.0.2.10:8001\n\t}\n"
+                                  "\treverse_proxy https://192.0.2.10:8000\n}\n"
+                                  "x.example.com {\n\treverse_proxy {\n\t\tto 192.0.2.10:8002-8004\n\t}\n}\n")
+        self.assertEqual(self.run_cli("port"), (0, "8005\n", ""))
+
     def init(self, *answers, **scripts):
         """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""
         self.patch(hn, "CONFIG", str(self.lab / "config.toml"))

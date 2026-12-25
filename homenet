@@ -365,9 +365,10 @@ def local_ips():
     return [a for fam, a in addrs if fam == "inet"] + [a for fam, a in addrs if fam == "inet6"]
 
 
-def used_ports(sites):
-    used = {int(s["backend"].rsplit(":", 1)[1]) for s in sites.values()
-            if s["backend"] and s["backend"].startswith(DEFAULT_HOST + ":")}
+def used_ports(caddy):
+    used = set()  # anywhere in the Caddyfile, also as a range HOST:8000-8002
+    for lo, hi in re.findall(rf"(?<![\d.]){re.escape(DEFAULT_HOST)}:(\d+)(?:-(\d+))?", caddy):
+        used |= set(range(int(lo), int(hi or lo) + 1))
     if DEFAULT_HOST in local_ips():
         ss = output("ss", "-ltnH")
         used |= {int(l.split()[3].rsplit(":", 1)[1]) for l in ss.splitlines() if l.split()}
@@ -375,8 +376,7 @@ def used_ports(sites):
 
 
 def cmd_port(a):
-    _, _, _, _, sites = load()
-    used = used_ports(sites)
+    used = used_ports(load()[0])
     free = next((p for p in APP_PORTS if p not in used), None)
     if free is None:
         die(f"no free port in {APP_PORTS.start}-{APP_PORTS.stop - 1}")
