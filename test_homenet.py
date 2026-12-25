@@ -3,7 +3,7 @@
 The add/rm tests run the real shell scripts against a Caddyfile and a hosts list in a temp folder,
 with fake caddy, pihole-FTL, dig and curl first on PATH. Nothing leaves this machine.
 """
-import contextlib, importlib.machinery, importlib.util, io, os, pathlib, re, subprocess, sys, tempfile, unittest
+import contextlib, importlib.machinery, importlib.util, io, os, pathlib, re, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 
 _p = pathlib.Path(__file__).with_name("homenet")
@@ -176,7 +176,7 @@ class AddRm(unittest.TestCase):
 
     def attach(self, lab):
         """Point homenet at the stand-ins in this folder."""
-        for script in ("CADDY_APPLY", "DNS_APPLY", "DNS_READ"):
+        for script in ("LOCKED", "CADDY_APPLY", "DNS_APPLY", "DNS_READ"):
             text = getattr(hn, script)
             for real, fake in (("/root/homenet-backups", "backups"), ("/run/homenet.lock", "lock"),
                                ("/etc/pihole/pihole.toml", "pihole.toml"), ("/etc/dnsmasq.d", "dnsmasq.d"), ("/proc/", "proc/")):
@@ -495,6 +495,27 @@ class AddRm(unittest.TestCase):
         self.assertEqual(self.run_cli("port"), (0, "8000\n", ""))
         self.patch(hn, "local_ips", lambda: ["192.0.2.10"])
         self.assertEqual(self.run_cli("port"), (0, "8000\n", ""))
+
+    def test_rollback_waits_for_a_write_that_outlived_its_connection(self):
+        """Ctrl-C ends the local ssh while the script on the Caddy host is still validating."""
+        before = self.state()
+        (self.lab / "bin/flock").unlink()  # the real one
+        real, late = hn.sh, []
+
+        def sh(host, script, *args):
+            if script == hn.CADDY_APPLY and not late:
+                slow = script.replace("in_env \"$bin\" validate", "touch \"$LAB/started\"; /bin/sleep 1; in_env \"$bin\" validate")
+                late.append(threading.Thread(target=real, args=(host, slow, *args)))
+                late[0].start()
+                while not (self.lab / "started").exists():
+                    time.sleep(0.01)
+                raise KeyboardInterrupt
+            return real(host, script, *args)
+        self.patch(hn, "sh", sh)
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_cli("add", "notes", "8080")
+        late[0].join()
+        self.assertEqual(self.state(), before)
 
     def init(self, *answers, **scripts):
         """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""

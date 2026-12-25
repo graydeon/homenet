@@ -433,20 +433,21 @@ def rollback(name, undo):
     """Take back what a failed add wrote. `undo` holds "dns": (the entry, those there before), "caddy": (before, after).
 
     Works from a fresh read, so edits others made since are kept and a write that never landed is a no-op.
+    That read takes the lock: after Ctrl-C or a lost ssh connection, our own write may still be running over there.
     DNS goes first: while the Caddy marker is there, homenet still owns the name and can finish the job.
     """
     if not undo:
         return
 
     def undo_dns():
-        hosts = parse_dns(sh_ok(PIHOLE, DNS_READ))[0]
+        hosts = parse_dns(sh_ok(PIHOLE, LOCKED + DNS_READ))[0]
         entry, old = undo["dns"]
         if entry in hosts:
             apply_dns(hosts, [h for h in hosts if h not in (entry, *old)] + old)
 
     def undo_caddy():
         before, after = undo["caddy"]
-        live = sh_ok(CADDY, 'cat "$1"', CADDY["caddyfile"])
+        live = sh_ok(CADDY, LOCKED + 'cat "$1"', CADDY["caddyfile"])
         mine, old = (block_re(name).search(t) for t in (after, before))
         now = block_re(name).search(live)
         if live == after:
