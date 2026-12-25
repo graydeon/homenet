@@ -1,26 +1,45 @@
-![homenet: http://192.168.1.10:8080 becomes https://notes.home.arpa](assets/banner.png)
+![homenet: http://192.0.2.10:8080 becomes https://notes.home.arpa](assets/banner.png)
 
 # homenet
 
-One command gives an app on your home network an HTTPS name: `homenet add notes 8080` makes `https://notes.home.arpa` work, using your Pi-hole for DNS and Caddy as the reverse proxy.
+`homenet add notes 8080` turns `http://192.0.2.10:8080` into `https://notes.home.arpa`. It adds the DNS record to your Pi-hole and the HTTPS route to your Caddy, then checks that the name works.
 
-Before, you type `http://192.168.1.10:8080` into a browser and click past a certificate warning. After, it is `https://notes.home.arpa` with a trusted cert.
+**You need** a Pi-hole v6 and a Caddy, with root SSH to both (or both on this machine). Don't have them? `homenet init` can install them on Debian. [Details](#requirements)
 
 ```
+$ homenet add notes 8080 --dry-run      # print the exact changes, write nothing
 $ homenet add notes 8080
-caddy: notes.home.arpa -> 192.168.1.10:8080 (added)
-dns:   notes.home.arpa -> 192.168.1.3 (added)
-check: dns notes.home.arpa -> 192.168.1.3 ok
+caddy: notes.home.arpa -> 192.0.2.10:8080 (added)
+dns:   notes.home.arpa -> 192.0.2.3 (added)
+check: dns notes.home.arpa -> 192.0.2.3 ok
 check: https notes.home.arpa -> 200 (tls trusted) ok
 ```
 
+**If anything fails, `add` undoes itself** and exits non-zero: a rejected Caddyfile, a failed Caddy reload, a failed DNS write, or a health check that does not pass. Start your app first, since an app that is not answering fails the health check:
+
+```
+$ homenet add notes 8080
+caddy: notes.home.arpa -> 192.0.2.10:8080 (added)
+dns:   notes.home.arpa -> 192.0.2.3 (added)
+check: dns notes.home.arpa -> 192.0.2.3 ok
+check: https notes.home.arpa -> 502 (tls trusted) backend not answering
+homenet: add failed, rolling back notes.home.arpa
+homenet: rolled back; notes.home.arpa is as it was before this add
+$ echo $?
+3
+```
+
+The `192.0.2.x` addresses here are documentation placeholders (RFC 5737). Use your own.
+
 ## How it stays safe
 
+- `--dry-run` on `add` and `rm` reads the live state and prints the Caddyfile and `dns.hosts` lines that would change. It does not ask Caddy to validate them; the real run does.
+- Rollback takes back only what this `add` changed. A failed `--replace` returns to the old backend, a re-run that changed nothing removes nothing, and edits others made in the meantime are kept. If the rollback itself cannot finish (a host went away), it prints `ROLLBACK INCOMPLETE` and what to run.
 - Compare-and-set: every write checks the Caddyfile or `dns.hosts` is still what homenet read, under a lock, and retries if someone else changed it.
-- Caddy validates the new Caddyfile before it is written. If the reload still fails, the previous file is put back.
+- Caddy validates the new Caddyfile before it is written.
 - Each write keeps a timestamped backup in `/root/homenet-backups/` on that host; the last 30 are kept.
 - Ownership markers: homenet only changes or removes sites between its own `# homenet:begin/end NAME` comments, and refuses names that exist anywhere else.
-- Re-running `add` or `rm` finishes a half-done run and changes nothing when the state is already right.
+- Re-running `add` or `rm` changes nothing when the state is already right. `rm` does not roll back: if it stops halfway, run it again.
 
 Measured: `homenet init` took a fresh Debian box to a working setup in 1m03.8s; `add` takes 1.5s on a fresh box.
 
@@ -48,16 +67,16 @@ Manual install: `install -m 755 homenet ~/.local/bin/homenet` (any directory on 
 
 ```toml
 domain = "home.arpa"
-default_host = "192.168.1.10"
+default_host = "192.0.2.10"
 app_ports = [8000, 8099]
 
 [pihole]
-ip = "192.168.1.2"
-run = "ssh root@192.168.1.2"
+ip = "192.0.2.2"
+run = "ssh root@192.0.2.2"
 
 [caddy]
-ip = "192.168.1.3"
-run = "ssh root@192.168.1.3"
+ip = "192.0.2.3"
+run = "ssh root@192.0.2.3"
 caddyfile = "/etc/caddy/Caddyfile"
 # docker = "caddy"
 ```
@@ -76,10 +95,11 @@ homenet port                   next free port in app_ports on the default host
 homenet add NAME BACKEND       BACKEND is ip:port, or a bare port on the default host
 homenet add NAME BACKEND --replace   repoint a name homenet added
 homenet rm NAME                remove a name homenet added
+homenet add|rm ... --dry-run   print the DNS and Caddy changes, write nothing
 homenet verify NAME            check DNS, the HTTPS route and the backend
 ```
 
-Bind your app to `0.0.0.0` or the default host's LAN address, not `127.0.0.1`, so Caddy can reach it. Exit codes: 0 working, 1 error or name taken, 3 registered but the backend is not answering (start the app, then `homenet verify`).
+Bind your app to `0.0.0.0` or the default host's LAN address, not `127.0.0.1`, so Caddy can reach it. Exit codes: 0 working, 1 error or name taken, 3 the backend is not answering. When `add` exits 1 or 3, it has rolled back what it changed.
 
 ## Limits
 
@@ -90,7 +110,7 @@ Bind your app to `0.0.0.0` or the default host's LAN address, not `127.0.0.1`, s
 
 To get the green padlock, trust Caddy's internal root CA on each client: copy `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt` (in Docker: `/data/caddy/pki/authorities/local/root.crt`) from the Caddy host and add it to the device's trusted certificates.
 
-Tests: `python3 -m unittest test_homenet` (offline).
+Tests: `python3 -m unittest test_homenet` (offline, with fake Pi-hole and Caddy commands).
 
 Also by me: [sbx](https://github.com/graydeon/sbx) · [dibs](https://github.com/graydeon/dibs) · [Mousa](https://github.com/graydeon/mousa)
 

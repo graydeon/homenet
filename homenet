@@ -4,6 +4,7 @@
 The live hosts are the only source of truth: Caddy and Pi-hole v6.
 Every write is compare-and-set under a lock, validated before it lands, and
 convergent: running the same `add` or `rm` twice changes nothing the second time.
+An `add` that fails, or whose health check fails, puts back what it changed.
 
   homenet init                   detect or install Pi-hole and Caddy, write the config
   homenet list [--json]          every name on the network and where it points
@@ -11,11 +12,12 @@ convergent: running the same `add` or `rm` twice changes nothing the second time
   homenet port                   next free app port on the default host
   homenet add NAME BACKEND       BACKEND is ip:port, or a bare port on the default host
   homenet rm NAME                remove a name homenet added
+                                 add and rm take --dry-run: print the changes, write nothing
   homenet verify NAME            DNS + proxy + backend check
 
 Config: {config}
 """
-import argparse, hashlib, json, os, re, shlex, subprocess, sys, tomllib
+import argparse, difflib, hashlib, json, os, re, shlex, shutil, subprocess, sys, tomllib
 
 CONFIG = os.path.expanduser("~/.config/homenet/config.toml")
 ZONE = ".home.arpa"
@@ -31,15 +33,17 @@ BACKUP = ('mkdir -p /root/homenet-backups && cp -p "$F" "/root/homenet-backups/$
 # $1 Caddyfile, $2 Docker container or empty, $3 sha256 of the file we read, $4 new contents
 CADDY_APPLY = 'set -e\nF=$1\n' + LOCKED + r'''
 C=$2; if [ -n "$C" ]; then caddy() { docker exec -i "$C" caddy "$@"; }; conf=/etc/caddy/Caddyfile; else conf=$F; fi
-new=$(mktemp); trap 'rm -f "$new" "$new.err"' EXIT; printf %s "$4" > "$new"
+new=$(mktemp); prev=$(mktemp); trap 'rm -f "$new" "$new.err" "$prev"' EXIT; printf %s "$4" > "$new"
 [ "$(sha256sum < "$F" | cut -d' ' -f1)" = "$3" ] || { echo "Caddyfile changed underneath us" >&2; exit 75; }
 caddy validate --adapter caddyfile --config /dev/stdin < "$new" >/dev/null 2>"$new.err" \
   || { grep -v '"level":"info"\|"level":"warn"' "$new.err" >&2; exit 65; }
 ''' + BACKUP + r'''
-prev=$(ls -1t /root/homenet-backups/"$(basename "$F")".* | head -1)
-cat "$new" > "$F"   # in place: a container may bind-mount this inode
-if ! caddy reload --config "$conf" </dev/null >/dev/null 2>&1; then
-  cat "$prev" > "$F"; caddy reload --config "$conf" </dev/null >/dev/null 2>&1 || true
+cat "$F" > "$prev"
+# in place: a container may bind-mount this inode
+if ! { cat "$new" > "$F" && caddy reload --config "$conf" </dev/null >/dev/null 2>&1; }; then
+  cat "$prev" > "$F" || { echo "could not restore $F; copy it back from /root/homenet-backups" >&2; exit 1; }
+  caddy reload --config "$conf" </dev/null >/dev/null 2>&1 \
+    || { echo "caddy reload failed; previous Caddyfile restored, but reloading that failed too: check Caddy" >&2; exit 1; }
   echo "caddy reload failed; previous Caddyfile restored" >&2; exit 1
 fi
 '''
@@ -300,9 +304,80 @@ def retry(fn):
     die("config kept changing under concurrent edits; try again")
 
 
+def show_plan(caddy, new_caddy, hosts, new_hosts):
+    """--dry-run output: the exact lines each write would add (+) or remove (-)."""
+    if new_caddy != caddy:
+        print(f"\n{CADDY['caddyfile']} on {CADDY['ip']}:")
+        diff = difflib.unified_diff(caddy.splitlines(), new_caddy.splitlines(), n=0, lineterm="")
+        print("\n".join(list(diff)[2:]))
+    if new_hosts != hosts:
+        print(f"\nPi-hole dns.hosts on {PIHOLE['ip']}:")
+        print("\n".join([f"-{h}" for h in hosts if h not in new_hosts] + [f"+{h}" for h in new_hosts if h not in hosts]))
+    print("\ndry run: nothing was written")
+
+
+def without_block(name, caddy):
+    return block_re(name).sub("\n", caddy, count=1).rstrip("\n") + "\n"
+
+
+def with_block(name, caddy, text):
+    return block_re(name).sub(lambda _: "\n" + text, caddy, count=1)
+
+
+def rollback(name, undo):
+    """Take back what a failed add wrote. `undo` holds "dns": the entry, "caddy": (before, after).
+
+    Works from a fresh read, so edits others made since are kept and a write that never landed is a no-op.
+    DNS goes first: while the Caddy marker is there, homenet still owns the name and can finish the job.
+    """
+    if not undo:
+        return
+
+    def undo_dns():
+        hosts = parse_dns(sh_ok(PIHOLE, DNS_READ))[0]
+        if undo["dns"] in hosts:
+            apply_dns(hosts, [h for h in hosts if h != undo["dns"]])
+
+    def undo_caddy():
+        before, after = undo["caddy"]
+        live = sh_ok(CADDY, 'cat "$1"', CADDY["caddyfile"])
+        mine, old = (block_re(name).search(t) for t in (after, before))
+        now = block_re(name).search(live)
+        if live == after:
+            apply_caddy(live, before)
+        elif now and now.group(0).strip("\n") == mine.group(0).strip("\n"):
+            apply_caddy(live, with_block(name, live, old.group(0).lstrip("\n")) if old else without_block(name, live))
+
+    print(f"homenet: add failed, rolling back {name}", file=sys.stderr)
+    try:
+        if "dns" in undo:
+            retry(undo_dns)
+        if "caddy" in undo:
+            retry(undo_caddy)
+    except (Exception, SystemExit) as e:
+        if not isinstance(e, SystemExit):  # die() has already printed its message
+            print(f"homenet: {e}", file=sys.stderr)
+        print(f"homenet: ROLLBACK INCOMPLETE for {name}: see `homenet list`, then fix it with `homenet rm` or "
+              "`homenet add --replace`. Backups are in /root/homenet-backups on each host.", file=sys.stderr)
+        return
+    print(f"homenet: rolled back; {name} is as it was before this add", file=sys.stderr)
+
+
 def cmd_add(a):
     name, backend = norm_name(a.name), norm_backend(a.backend)
     proxy = CADDY["ip"]
+    entry = f"{proxy} {name}"
+    undo = {}
+    if not a.dry_run and (missing := [t for t in ("dig", "curl") if not shutil.which(t)]):
+        die(f"{' and '.join(missing)} not found; the health check after add needs it")
+
+    def write(key, saved, apply, *args):
+        undo[key] = saved  # before the write: if the connection drops midway, it may still have landed
+        try:
+            apply(*args)
+        except Conflict:  # refused, nothing was written
+            del undo[key]
+            raise
 
     def go():
         caddy, hosts, dns, wild, sites = load()
@@ -311,30 +386,40 @@ def cmd_add(a):
         if owner and not (site and site["managed"]):
             die(f"{name} is taken by {owner}; pick another name (homenet list)")
         want = block(name, backend)
+        new_caddy, what = caddy, f"-> {backend} (unchanged)"
         if site and site["managed"]:
-            m = block_re(name).search(caddy)
-            if m.group(0).strip("\n") != want.strip("\n"):
+            if block_re(name).search(caddy).group(0).strip("\n") != want.strip("\n"):
                 if not a.replace:
                     die(f"{name} already points at {site['backend']}; pass --replace to repoint it")
-                apply_caddy(caddy, block_re(name).sub("\n" + want, caddy, count=1))
-                print(f"caddy: {name} repointed -> {backend}")
-            else:
-                print(f"caddy: {name} -> {backend} (unchanged)")
+                new_caddy, what = with_block(name, caddy, want), f"repointed -> {backend}"
         else:
-            apply_caddy(caddy, caddy.rstrip("\n") + "\n\n" + want)
-            print(f"caddy: {name} -> {backend} (added)")
-        entry = f"{proxy} {name}"
-        if entry in hosts:
-            print(f"dns:   {name} -> {proxy} (unchanged)")
-        else:
-            apply_dns(hosts, hosts + [entry])
-            print(f"dns:   {name} -> {proxy} (added)")
+            new_caddy, what = caddy.rstrip("\n") + "\n\n" + want, f"-> {backend} (added)"
+        new_hosts = hosts if entry in hosts else hosts + [entry]
+        if a.dry_run:
+            what = what.replace("(added)", "(would be added)").replace("repointed", "would be repointed")
+            print(f"caddy: {name} {what}\n"
+                  f"dns:   {name} -> {proxy} ({'unchanged' if new_hosts == hosts else 'would be added'})")
+            show_plan(caddy, new_caddy, hosts, new_hosts)
+            return
+        if new_caddy != caddy:
+            write("caddy", (caddy, new_caddy), apply_caddy, caddy, new_caddy)
+        print(f"caddy: {name} {what}")
+        if new_hosts != hosts:
+            write("dns", entry, apply_dns, hosts, new_hosts)
+        print(f"dns:   {name} -> {proxy} ({'unchanged' if new_hosts == hosts else 'added'})")
 
-    retry(go)
-    if OPEN_PORTS and backend.startswith(DEFAULT_HOST + ":") and int(backend.rsplit(":", 1)[1]) not in OPEN_PORTS:
-        print("warn:  port is outside app_ports and open_ports in the config, so the default host's firewall "
-              "may block Caddy; use `homenet port` for a port in range")
-    sys.exit(verify(name))
+    try:
+        retry(go)
+        if OPEN_PORTS and backend.startswith(DEFAULT_HOST + ":") and int(backend.rsplit(":", 1)[1]) not in OPEN_PORTS:
+            print("warn:  port is outside app_ports and open_ports in the config, so the default host's firewall "
+                  "may block Caddy; use `homenet port` for a port in range")
+        code = 0 if a.dry_run else verify(name)
+    except BaseException:  # die() and Ctrl-C included
+        rollback(name, undo)
+        raise
+    if code:
+        rollback(name, undo)
+    sys.exit(code)
 
 
 def cmd_rm(a):
@@ -351,18 +436,22 @@ def cmd_rm(a):
                 die(f"{name} was not added by homenet ({owner}); remove it by hand")
             print(f"{name}: absent")
             return
-        entry = f"{CADDY['ip']} {name}"
-        if entry in hosts:
-            apply_dns(hosts, [h for h in hosts if h != entry])
+        new_hosts = [h for h in hosts if h != f"{CADDY['ip']} {name}"]
+        new_caddy = without_block(name, caddy)
+        if a.dry_run:
+            show_plan(caddy, new_caddy, hosts, new_hosts)
+            return
+        if new_hosts != hosts:
+            apply_dns(hosts, new_hosts)
             print(f"dns:   {name} removed")
-        apply_caddy(caddy, block_re(name).sub("\n", caddy, count=1).rstrip("\n") + "\n")
+        apply_caddy(caddy, new_caddy)
         print(f"caddy: {name} removed")
 
     retry(go)
 
 
 def verify(name):
-    """0 = fully working, 1 = DNS or proxy broken, 3 = registered but backend unhealthy."""
+    """0 = fully working, 1 = DNS or proxy broken, 3 = DNS and proxy work but the backend does not answer."""
     proxy = CADDY["ip"]
     dig = ["dig", "+short", "+time=2", "+tries=1", f"@{PIHOLE['ip']}", name]
     got = subprocess.run(dig, capture_output=True, text=True).stdout.split()
@@ -463,8 +552,10 @@ def main():
     s = sub.add_parser("port"); s.set_defaults(f=cmd_port)
     s = sub.add_parser("add"); s.add_argument("name"); s.add_argument("backend")
     s.add_argument("--replace", action="store_true", help="repoint a homenet name at a new backend")
+    s.add_argument("--dry-run", action="store_true", help="print the DNS and Caddy changes, write nothing")
     s.set_defaults(f=cmd_add)
     s = sub.add_parser("rm"); s.add_argument("name"); s.set_defaults(f=cmd_rm)
+    s.add_argument("--dry-run", action="store_true", help="print the DNS and Caddy changes, write nothing")
     s = sub.add_parser("verify"); s.add_argument("name")
     s.set_defaults(f=lambda a: sys.exit(verify(norm_name(a.name))))
     a = p.parse_args()
