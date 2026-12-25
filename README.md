@@ -29,6 +29,8 @@ $ echo $?
 3
 ```
 
+**Any domain works.** `home.arpa` is the default; set `domain` in the config to `lan`, `internal` or a domain you own.
+
 The `192.0.2.x` addresses here are documentation placeholders (RFC 5737). Use your own.
 
 ## How it stays safe
