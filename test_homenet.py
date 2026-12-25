@@ -129,7 +129,7 @@ if [ "$1" = validate ]; then pwd > "$LAB/validated-in"; cat >/dev/null; [ -e "$L
 echo "pihole write" >> "$LAB/calls"
 if [ -e "$LAB/dns-fails" ]; then echo "FTL says no" >&2; exit 1; fi
 if [ -e "$LAB/dns-write-once" ]; then [ ! -e "$LAB/written" ] || exit 1; touch "$LAB/written"; fi
-echo "$3" | python3 -c 'import json, sys; h = json.load(sys.stdin); print("[ " + ", ".join(h) + " ]" if h else "[]")' > "$LAB/hosts"
+echo "$3" | python3 -c 'import json, sys; h = json.load(sys.stdin); print("[ " + ", ".join(h) + " ]" if h else "[]")' > "$LAB/hosts.new" && mv "$LAB/hosts.new" "$LAB/hosts"
 """,
     "dig": """if [ -e "$LAB/dns-dead" ]; then exit 0; fi
 grep -q "$6" "$LAB/hosts" && echo 192.0.2.3; true""",
@@ -523,6 +523,18 @@ class AddRm(unittest.TestCase):
                                   "\treverse_proxy https://192.0.2.10:8000\n}\n"
                                   "x.example.com {\n\treverse_proxy {\n\t\tto 192.0.2.10:8002-8004\n\t}\n}\n")
         self.assertEqual(self.run_cli("port"), (0, "8005\n", ""))
+
+    def test_ten_adds_at_once(self):
+        (self.lab / "bin/flock").unlink()  # the real one
+        code = (f"import sys, test_homenet as t; h = t.AddRm('test_add_then_rm'); h.attach({str(self.lab)!r}); "
+                "sys.argv = ['homenet', 'add', sys.argv[1], '8080']; t.hn.main()")
+        ps = [subprocess.Popen([sys.executable, "-c", code, f"app{i}"], cwd=_p.parent, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True) for i in range(10)]
+        out = [p.communicate()[0] for p in ps]
+        self.assertEqual([p.returncode for p in ps], [0] * 10, "\n".join(out))
+        caddy, hosts = self.state()
+        for i in range(10):
+            self.assertEqual((caddy.count(f"begin app{i}."), hosts.count(f" app{i}.")), (1, 1))
 
     def init(self, *answers, **scripts):
         """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""

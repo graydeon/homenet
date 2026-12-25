@@ -17,7 +17,7 @@ An `add` that fails, or whose health check fails, puts back what it changed.
 
 Config: {config}
 """
-import argparse, builtins, difflib, hashlib, ipaddress, json, os, re, shlex, shutil, subprocess, sys, tomllib
+import argparse, builtins, difflib, hashlib, ipaddress, json, os, random, re, shlex, shutil, subprocess, sys, time, tomllib
 
 CONFIG = os.path.expanduser("~/.config/homenet/config.toml")
 ZONE = ".home.arpa"
@@ -396,11 +396,11 @@ def apply_dns(hosts, new_hosts):
 
 
 def retry(fn):
-    for _ in range(5):
+    for _ in range(30):
         try:
             return fn()
         except Conflict:
-            continue
+            time.sleep(random.random() / 2)  # so that several adds at once do not keep colliding
     die("config kept changing under concurrent edits; try again")
 
 
