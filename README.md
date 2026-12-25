@@ -11,13 +11,17 @@ It is for people who already run Pi-hole v6 and Caddy at home, start small web a
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/graydeon/homenet/main/install.sh | bash
+export PATH="$HOME/.local/bin:$PATH"   # if it is not on your PATH yet
 homenet init        # asks where your Pi-hole and Caddy are
 ```
 
 **Before you install:**
 
 - It needs root on the Pi-hole and Caddy hosts, over SSH or by running on them.
-- The certificates come from Caddy's own authority, so [every phone and laptop must trust it once](#open-it-in-a-browser). Until then browsers show a warning.
+- The certificates come from Caddy's own authority, so [every phone and laptop must trust it once](#open-it-in-a-browser). Until then browsers show a warning. That authority is not limited to your names: whoever gets its root key from the Caddy host can make certificates those devices accept for any site.
+- Your devices must use the Pi-hole for DNS, or the names do not open.
+- Pi-hole in Docker is not supported by `init` and not tested: `init` looks for `pihole-FTL` on the host.
+- The machine you run it on needs Python 3.11+, `dig` and `curl` (Debian/Ubuntu: `apt install python3 dnsutils curl`).
 
 The `192.0.2.x` addresses here are documentation placeholders (RFC 5737). `home.arpa` is the default domain; [others work](#install).
 
@@ -123,7 +127,8 @@ Bind your app to `0.0.0.0` or the default host's LAN address, not `127.0.0.1`, s
 ## Limits
 
 - `list` sees Pi-hole `dns.hosts`, `/etc/dnsmasq.d/*.conf` and the Caddyfile's sites. A name defined anywhere else is invisible to it.
-- A wildcard `address=` line in `/etc/dnsmasq.d` makes homenet refuse every name under it as taken. One in `misc.dnsmasq_lines` is not seen, and `add` works beside it.
+- A wildcard `address=` line in `/etc/dnsmasq.d` makes homenet refuse every name under it as taken, even when Pi-hole ignores that folder (v6 does unless `misc.etc_dnsmasq_d` is on). Remove the old file. One in `misc.dnsmasq_lines` is not seen, and `add` works beside it.
+- Pi-hole in Docker: `init` does not find it and offers to install a second one. Not tested.
 - One Pi-hole and one Caddy: no second Pi-hole is kept in step. Backends are IPv4 `ip:port`.
 - `{$VAR}`: a Caddy on the host started with `--envfile` is refused if the Caddyfile uses `{$VAR}` or `import`, since `caddy reload` cannot read that file; use `EnvironmentFile=` in the unit. In imported files a missing variable is not noticed. In Docker, set variables on the container (`-e`, `--env-file`): ones set by an entrypoint script or `--envfile` are not seen.
 - `init` installs only on Debian-family systems; only Debian 13 was tested. Caddy in Docker must already be running.
