@@ -450,6 +450,13 @@ class AddRm(unittest.TestCase):
         self.assertEqual(self.run_with_closed_pipe("add", "notes", "8080"), 3)
         self.assertEqual(self.state(), before)
 
+    def test_names_in_capitals_are_taken(self):
+        self.hosts.write_text("[ 192.0.2.20 NAS.home.arpa ]\n")
+        self.caddyfile.write_text("Wiki.home.arpa {\n\trespond ok\n}\n")
+        for name in ("nas", "wiki"):
+            self.assertEqual(self.run_cli("check", name)[0], 1, name)
+            self.assertIn("is taken by", self.run_cli("add", name, "8080")[2])
+
     def init(self, *answers, **scripts):
         """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""
         self.patch(hn, "CONFIG", str(self.lab / "config.toml"))

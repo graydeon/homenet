@@ -243,10 +243,10 @@ def parse_dns(out):
     hosts = parse_hosts(hosts_out)
     names, wild = {}, []
     for e in hosts:
-        ip, *ns = e.split()
+        ip, *ns = e.lower().split()
         for n in ns:
             names.setdefault(n, (ip, "pihole"))
-    for line in dnsmasq.splitlines():
+    for line in dnsmasq.lower().splitlines():
         line = line.split("#", 1)[0].strip()
         if m := re.fullmatch(r"address=/([^/]+)/(\S+)", line):
             names.setdefault(m[1], (m[2], "dnsmasq"))
@@ -268,7 +268,7 @@ def parse_caddy(text):
             managed.add(m[1])
         code = re.sub(r"(^|\s)#.*", "", line).strip()
         if depth == 0 and code.endswith("{"):
-            cur = [a.strip().split("://")[-1].rsplit(":", 1)[0] for a in code[:-1].split(",")]
+            cur = [a.strip().split("://")[-1].rsplit(":", 1)[0] for a in code[:-1].lower().split(",")]
             cur = [a for a in cur if a.endswith(ZONE)]
             for a in cur:
                 sites.setdefault(a, {"backend": None, "managed": False})
