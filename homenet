@@ -626,7 +626,7 @@ def cmd_init(a):
     run_for = lambda ip: "" if ip in here else f"ssh root@{ip}"
     c = {"domain": ask("local domain (not .local, mDNS owns it)", "home.arpa")}
     c["default_host"] = ask("IP of the machine your apps run on", here[0] if here else "")
-    c["app_ports"] = [int(p) for p in ask("port range for `homenet port`", "8000-8099").split("-")]
+    c["app_ports"] = [int(p) for p in re.findall(r"\d+", ask("port range for `homenet port`", "8000-8099"))]
     ip = ask("Pi-hole IP (where it is, or where to install it)", here[0] if here else "")
     c["pihole"] = {"ip": ip, "run": ask("command that gives a root shell on the Pi-hole host (- = this machine)", run_for(ip))}
     ip = ask("Caddy IP (where it is, or where to install it)", ip)

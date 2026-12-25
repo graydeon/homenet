@@ -574,7 +574,7 @@ class AddRm(unittest.TestCase):
         self.assertEqual(self.run_cli("rm", "notes")[0], 0)
         self.assertNotIn(b"notes", self.caddyfile.read_bytes())
 
-    def init(self, *answers, **scripts):
+    def init(self, *answers, ports="", **scripts):
         """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""
         self.patch(hn, "CONFIG", str(self.lab / "config.toml"))
         for f, body in {"id": "echo ${FAKE_UID:-0}", "pihole-FTL": '[ -e "$LAB/pihole" ] && echo "[]"', **scripts}.items():
@@ -583,7 +583,7 @@ class AddRm(unittest.TestCase):
         self.patch(hn, "PIHOLE_INSTALL", 'echo pihole >> "$LAB/calls"; touch "$LAB/pihole"; echo "homenet-password s3cret"')
         self.patch(hn, "CADDY_INSTALL", 'echo caddy >> "$LAB/calls"')
         self.patch(hn, "local_ips", lambda: ["192.0.2.10"])
-        with mock.patch("builtins.input", side_effect=["", "", "", *answers]):
+        with mock.patch("builtins.input", side_effect=["", "", ports, *answers]):
             return self.run_cli("init")
 
     def test_init_does_not_offer_an_install_when_the_host_cannot_be_reached(self):
@@ -603,6 +603,13 @@ class AddRm(unittest.TestCase):
         code, _, err = self.init("pihole.lan", "", "", "", "", "")
         self.assertEqual(code, 1)
         self.assertIn("bad answer: 'pihole.lan'", err)
+
+    def test_init_takes_a_port_range_in_other_words(self):
+        code, _, err = self.init("", "", "", "", "", str(self.caddyfile), "y", ports="8000 to 8099")
+        self.assertEqual(code, 0, err)
+        self.assertIn("app_ports = [8000, 8099]", (self.lab / "config.toml").read_text())
+        (self.lab / "config.toml").unlink()
+        self.assertIn("bad answer", self.init("", "", "", "", "", "", ports="many")[2])
 
     def test_init_shows_the_password_of_the_pihole_it_installed(self):
         self.patch(hn.shutil, "which", lambda t: t)
