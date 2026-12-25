@@ -249,25 +249,26 @@ def parse_dns(out):
             names.setdefault(n, (ip, "pihole"))
     for line in dnsmasq.lower().splitlines():
         line = line.split("#", 1)[0].strip()
-        if m := re.fullmatch(r"address=/([^/]+)/(\S+)", line):
-            names.setdefault(m[1], (m[2], "dnsmasq"))
-            wild.append(m[1])
-        elif m := re.fullmatch(r"host-record=(.+)", line):
-            *ns, ip = m[1].split(",")
-            for n in ns:
-                names.setdefault(n.strip(), (ip.strip(), "dnsmasq"))
-        elif m := re.fullmatch(r"cname=([^,]+),(.+)", line):
-            names.setdefault(m[1].strip(), ("cname:" + m[2].strip(), "dnsmasq"))
+        if m := re.fullmatch(r"address=/(.+)/(\S*)", line):  # also address=/a/b/IP
+            wild += m[1].split("/")
+            names |= {n: (m[2], "dnsmasq") for n in m[1].split("/") if n not in names}
+        elif m := re.fullmatch(r"(host-record|cname)=(.+)", line):  # both may end in a TTL
+            f = [x.strip() for x in m[2].split(",") if not x.strip().isdigit()]
+            ns = f[:-1] if m[1] == "cname" else [x for x in f if not re.search(r":|\.\d+$", x)]
+            to = "cname:" + f[-1] if m[1] == "cname" else next((x for x in f if x not in ns), "")
+            names |= {n: (to, "dnsmasq") for n in ns if n not in names}
     return hosts, names, wild
 
 
 def parse_caddy(text):
     """Return {name: {"backend": first upstream or None, "managed": bool}} for sites in the zone."""
-    sites, depth, cur = {}, 0, []
+    sites, depth, cur, addrs = {}, 0, [], ""
     for line in text.splitlines():
         code = re.sub(r"(^|\s)#.*", "", line).strip()
+        if depth == 0:
+            addrs = (addrs + " " + code).strip() if addrs.endswith(",") else code  # a list may go on after a comma
         if depth == 0 and code.endswith("{"):
-            cur = [a.strip().split("://")[-1].rsplit(":", 1)[0] for a in code[:-1].lower().split(",")]
+            cur = [a.split("://")[-1].rsplit(":", 1)[0] for a in re.split(r"[,\s]+", addrs[:-1].lower())]
             cur = [a for a in cur if a.endswith(ZONE)]
             for a in cur:
                 sites.setdefault(a, {"backend": None, "managed": False})

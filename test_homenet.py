@@ -553,6 +553,18 @@ class AddRm(unittest.TestCase):
             self.assertEqual((code, self.state()), (1, before))
             self.assertIn("notes.home.arpa", err)
 
+    def test_every_name_of_a_line_that_has_several_is_taken(self):
+        self.caddyfile.write_text("a.home.arpa,\n# and\nb.home.arpa {\n\trespond ok\n}\nhttp://c.home.arpa:80 d.home.arpa {\n\trespond ok\n}\n")
+        (self.lab / "dnsmasq.d").mkdir()
+        self.set("dnsmasq.d/x.conf", "address=/e.home.arpa/f.home.arpa/192.0.2.9\ncname=g.home.arpa,h.home.arpa,vault.home.arpa,60\n"
+                                     "host-record=nas1,i.home.arpa,j.home.arpa,192.0.2.7,fd00::7,60\n")
+        for n in "abcdefghij":
+            self.assertEqual(self.run_cli("check", n)[0], 1, n)
+        self.assertEqual(self.run_cli("check", "k")[0], 0)
+        names = hn.load()[2]
+        self.assertIn("nas1", names)
+        self.assertEqual((names["h.home.arpa"][0], names["j.home.arpa"][0]), ("cname:vault.home.arpa", "192.0.2.7"))
+
     def init(self, *answers, **scripts):
         """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""
         self.patch(hn, "CONFIG", str(self.lab / "config.toml"))
