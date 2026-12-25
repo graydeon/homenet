@@ -457,6 +457,21 @@ class AddRm(unittest.TestCase):
             self.assertEqual(self.run_cli("check", name)[0], 1, name)
             self.assertIn("is taken by", self.run_cli("add", name, "8080")[2])
 
+    def test_rm_and_add_after_caddy_moved_to_a_new_address(self):
+        self.run_cli("add", "notes", "8080")
+        by_hand = "[ 192.0.2.3 alpha.home.arpa, fd00::9 notes.home.arpa"
+        for moved in (f"{by_hand}, 192.0.2.99 notes.home.arpa ]\n",
+                      f"{by_hand}, 192.0.2.99 notes.home.arpa, 192.0.2.3 notes.home.arpa ]\n"):
+            self.hosts.write_text(moved)
+            self.set("code", "502")
+            self.assert_rolled_back(self.state(), 3)
+            self.set("code", "200")
+            self.assertEqual(self.run_cli("add", "notes", "8080")[0], 0)
+            self.assertEqual(self.hosts.read_text(), f"{by_hand}, 192.0.2.3 notes.home.arpa ]\n")
+        self.hosts.write_text(moved)
+        self.assertEqual(self.run_cli("rm", "notes")[0], 0)
+        self.assertEqual(self.state(), (CADDY, f"{by_hand} ]\n"))
+
     def init(self, *answers, **scripts):
         """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""
         self.patch(hn, "CONFIG", str(self.lab / "config.toml"))

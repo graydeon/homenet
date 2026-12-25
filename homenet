@@ -407,6 +407,11 @@ def show_plan(caddy, new_caddy, hosts, new_hosts):
     print("\ndry run: nothing was written")
 
 
+def own_dns(name, hosts):
+    """The entries homenet wrote for a name it owns. After Caddy has moved, they have its earlier address."""
+    return [h for h in hosts if h.split()[1:] == [name] and (":" in h) == (":" in CADDY["ip"])]
+
+
 def without_block(name, caddy):
     return block_re(name).sub("\n", caddy, count=1).rstrip("\n") + "\n"
 
@@ -416,7 +421,7 @@ def with_block(name, caddy, text):
 
 
 def rollback(name, undo):
-    """Take back what a failed add wrote. `undo` holds "dns": the entry, "caddy": (before, after).
+    """Take back what a failed add wrote. `undo` holds "dns": (the entry, those there before), "caddy": (before, after).
 
     Works from a fresh read, so edits others made since are kept and a write that never landed is a no-op.
     DNS goes first: while the Caddy marker is there, homenet still owns the name and can finish the job.
@@ -426,8 +431,9 @@ def rollback(name, undo):
 
     def undo_dns():
         hosts = parse_dns(sh_ok(PIHOLE, DNS_READ))[0]
-        if undo["dns"] in hosts:
-            apply_dns(hosts, [h for h in hosts if h != undo["dns"]])
+        entry, old = undo["dns"]
+        if entry in hosts:
+            apply_dns(hosts, [h for h in hosts if h not in (entry, *old)] + old)
 
     def undo_caddy():
         before, after = undo["caddy"]
@@ -485,7 +491,8 @@ def cmd_add(a):
                 new_caddy, what = with_block(name, caddy, want), f"repointed -> {backend}"
         else:
             new_caddy, what = caddy.rstrip("\n") + "\n\n" + want, f"-> {backend} (added)"
-        new_hosts = hosts if entry in hosts else hosts + [entry]
+        old = own_dns(name, hosts) if site else []
+        new_hosts = hosts if old == [entry] else [h for h in hosts if h not in old] + [entry]
         if a.dry_run:
             what = what.replace("(added)", "(would be added)").replace("repointed", "would be repointed")
             print(f"caddy: {name} {what}\n"
@@ -496,7 +503,7 @@ def cmd_add(a):
             write("caddy", (caddy, new_caddy), apply_caddy, caddy, new_caddy)
         print(f"caddy: {name} {what}")
         if new_hosts != hosts:
-            write("dns", entry, apply_dns, hosts, new_hosts)
+            write("dns", (entry, old), apply_dns, hosts, new_hosts)
         print(f"dns:   {name} -> {proxy} ({'unchanged' if new_hosts == hosts else 'added'})")
 
     try:
@@ -527,7 +534,7 @@ def cmd_rm(a):
                 die(f"{name} was not added by homenet ({owner}); remove it by hand")
             print(f"{name}: absent")
             return
-        new_hosts = [h for h in hosts if h != f"{CADDY['ip']} {name}"]
+        new_hosts = [h for h in hosts if h not in own_dns(name, hosts)]
         new_caddy = without_block(name, caddy)
         if a.dry_run:
             show_plan(caddy, new_caddy, hosts, new_hosts)
