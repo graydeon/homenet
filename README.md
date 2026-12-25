@@ -1,27 +1,35 @@
-![homenet: http://192.0.2.10:8080 becomes https://notes.home.arpa](assets/banner.png)
-
 # homenet
 
-`homenet add notes 8080` turns `http://192.0.2.10:8080` into `https://notes.home.arpa`. It adds the DNS record to your Pi-hole and the HTTPS route to your Caddy, then checks that the name works.
+**One command gives an app on your home network an HTTPS name.**
+`homenet add notes 8080` turns `http://192.0.2.10:8080` into `https://notes.home.arpa`: it adds the DNS record to your Pi-hole and the route to your Caddy, then checks the name over HTTPS. If the check fails, it undoes both.
 
-**You need** a Pi-hole v6 and a Caddy, with root SSH to both (or both on this machine). Don't have them? `homenet init` can install them on Debian. [Details](#requirements)
+It is for people who already run Pi-hole v6 and Caddy at home, start small web apps on ports, and are tired of adding each name in two places. If your apps are Docker containers with labels, or one wildcard DNS record is enough for you, [you may not need it](#similar-tools).
+
+![Terminal and browser: homenet add notes 8080 runs, then https://notes.home.arpa opens](assets/demo.gif)
+
+*Pi-hole v6 and Caddy on one Debian 13 box, not sped up. This browser already trusts Caddy's certificate authority.*
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/graydeon/homenet/main/install.sh | bash
+homenet init        # asks where your Pi-hole and Caddy are
+```
+
+**Before you install:**
+
+- It needs root on the Pi-hole and Caddy hosts, over SSH or by running on them.
+- The certificates come from Caddy's own authority, so [every phone and laptop must trust it once](#open-it-in-a-browser). Until then browsers show a warning.
+
+The `192.0.2.x` addresses here are documentation placeholders (RFC 5737). `home.arpa` is the default domain; [others work](#install).
+
+## When something fails
+
+`add` undoes itself and exits non-zero on a rejected Caddyfile, a failed Caddy reload, a failed DNS write or a health check that does not pass. Start your app first, since an app that is not answering fails the health check:
 
 ```
-$ homenet add notes 8080 --dry-run      # print the exact changes, write nothing
 $ homenet add notes 8080
 caddy: notes.home.arpa -> 192.0.2.10:8080 (added)
-dns:   notes.home.arpa -> 192.0.2.3 (added)
-check: dns notes.home.arpa -> 192.0.2.3 ok
-check: https notes.home.arpa -> 200 (tls trusted) ok
-```
-
-**If anything fails, `add` undoes itself** and exits non-zero: a rejected Caddyfile, a failed Caddy reload, a failed DNS write, or a health check that does not pass. Start your app first, since an app that is not answering fails the health check:
-
-```
-$ homenet add notes 8080
-caddy: notes.home.arpa -> 192.0.2.10:8080 (added)
-dns:   notes.home.arpa -> 192.0.2.3 (added)
-check: dns notes.home.arpa -> 192.0.2.3 ok
+dns:   notes.home.arpa -> 192.0.2.10 (added)
+check: dns notes.home.arpa -> 192.0.2.10 ok
 check: https notes.home.arpa -> 502 (tls trusted) backend not answering
 homenet: add failed, rolling back notes.home.arpa
 homenet: rolled back; notes.home.arpa is as it was before this add
@@ -29,44 +37,39 @@ $ echo $?
 3
 ```
 
-**Any domain works.** `home.arpa` is the default; set `domain` in the config to `lan`, `internal` or a domain you own.
+## Similar tools
 
-The `192.0.2.x` addresses here are documentation placeholders (RFC 5737). Use your own.
+- **A wildcard DNS record** replaces homenet's DNS half: on Pi-hole v6, `address=/home.arpa/CADDY_IP` in `misc.dnsmasq_lines` answers for every name, and each new app then needs only a Caddy block. homenet writes that block too, tests the name, and leaves names you never added unanswered.
+- **[caddy-docker-proxy](https://github.com/lucaslorentz/caddy-docker-proxy)** makes Caddy routes from Docker labels. If all your apps are containers, use it, with a wildcard record or dnsweaver for the DNS. homenet is for apps on a plain `ip:port`.
+- **[dnsweaver](https://github.com/maxfield-allison/dnsweaver)** runs all the time and keeps DNS records in step with Traefik, Caddy labels, nginx-proxy, Kubernetes, Proxmox or Incus, on Pi-hole and many other DNS servers. It does not write the proxy route.
+- **[Crenel](https://github.com/crenelhq/crenel)** is the closest: one command for the route and the DNS, read back afterwards. It also does Traefik, nginx, AdGuard Home, public Cloudflare records, a login in front of the app, and a second Pi-hole. homenet does less: a private name, one Pi-hole, one Caddy.
+- **[Nginx Proxy Manager](https://github.com/NginxProxyManager/nginx-proxy-manager)** has a web page and a large community. Choose it if you do not want a command line.
+- **A domain you own with a DNS-01 certificate** needs nothing installed on your devices. homenet needs no domain and no DNS provider key, but each device has to trust Caddy's authority. It cannot write DNS-01 sites.
 
-## How it stays safe
+## What it does to your files
 
-- `--dry-run` on `add` and `rm` reads the live state and prints the Caddyfile and `dns.hosts` lines that would change. It does not ask Caddy to validate them; the real run does.
+- `--dry-run` on `add` and `rm` prints the Caddyfile and `dns.hosts` lines that would change and writes nothing. It does not ask Caddy to validate them; the real run does.
 - Rollback takes back only what this `add` changed. A failed `--replace` returns to the old backend, a re-run that changed nothing removes nothing, and edits others made in the meantime are kept. If the rollback itself cannot finish (a host went away), it prints `ROLLBACK INCOMPLETE` and what to run.
 - Compare-and-set: every write checks the Caddyfile or `dns.hosts` is still what homenet read, under a lock, and retries if someone else changed it.
 - Caddy validates the new Caddyfile before it is written.
 - `{$VAR}` in your Caddyfile keeps its value: homenet validates and reloads as the Caddy service's user and with its environment (`Environment=` and `EnvironmentFile=`, drop-ins included), or with the running process's environment if Caddy was started another way. If a variable is missing there, it refuses and writes nothing. Values are never printed.
 - Each write keeps a timestamped backup in `/root/homenet-backups/` on that host; the last 30 are kept.
-- Ownership markers: homenet only changes or removes sites between its own `# homenet:begin/end NAME` comments, and refuses names that exist anywhere else.
+- Ownership markers: homenet only changes or removes sites between its own `# homenet:begin/end NAME` comments, and refuses names it finds anywhere else ([where it looks](#limits)).
 - Re-running `add` or `rm` changes nothing when the state is already right. `rm` does not roll back: if it stops halfway, run it again.
-
-Measured: `homenet init` took a fresh Debian box to a working setup in 1m03.8s; `add` takes 1.5s on a fresh box.
 
 ## Requirements
 
 - Pi-hole v6 (homenet edits `dns.hosts` through `pihole-FTL --config`).
 - Caddy, either installed on the host or in Docker with the Caddyfile bind-mounted at `/etc/caddy/Caddyfile`. homenet writes sites with `tls internal`. It has to be running. A Caddy on the host that systemd does not start directly also needs `bash` there.
-- SSH key access as root to the Pi-hole and Caddy hosts, or run homenet as root on the machine that has them.
+- Root on both hosts, by SSH key or by running homenet there.
 - On the machine running homenet: Python 3.11+, `dig` and `curl` (Debian/Ubuntu: `apt install python3 dnsutils curl`).
 
 Don't have Pi-hole or Caddy yet? `homenet init` can install them on a Debian host (it asks first). The check also accepts Ubuntu and other Debian derivatives, but only Debian 13 was tested.
 
 ## Install
 
-On a new Debian or Ubuntu, first `apt install python3 dnsutils curl` (with `sudo` if you are not root). Then:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/graydeon/homenet/main/install.sh | bash
-```
-
-Or read it first: `curl -fsSLO https://raw.githubusercontent.com/graydeon/homenet/main/install.sh`, look at it, then `bash install.sh`.
+The [two lines at the top](#homenet) are the install. To read the script first: `curl -fsSLO https://raw.githubusercontent.com/graydeon/homenet/main/install.sh`, look at it, then `bash install.sh`.
 From a clone: `git clone https://github.com/graydeon/homenet && cd homenet && ./install.sh`.
-
-Manual install: `install -m 755 homenet ~/.local/bin/homenet` (any directory on PATH works), then `homenet init`.
 
 `init` asks where Pi-hole and Caddy live and how to reach them, checks that both answer, offers to install whichever is missing, and writes `~/.config/homenet/config.toml`. To put both on one new Debian box, run it there as root and press Enter at every question, then answer `y` to the two installs. If it is interrupted, run it again.
 
@@ -120,7 +123,8 @@ Bind your app to `0.0.0.0` or the default host's LAN address, not `127.0.0.1`, s
 ## Limits
 
 - `list` sees Pi-hole `dns.hosts`, `/etc/dnsmasq.d/*.conf` and the Caddyfile's sites. A name defined anywhere else is invisible to it.
-- One Pi-hole and one Caddy. Backends are IPv4 `ip:port`.
+- A wildcard `address=` line in `/etc/dnsmasq.d` makes homenet refuse every name under it as taken. One in `misc.dnsmasq_lines` is not seen, and `add` works beside it.
+- One Pi-hole and one Caddy: no second Pi-hole is kept in step. Backends are IPv4 `ip:port`.
 - `{$VAR}`: a Caddy on the host started with `--envfile` is refused if the Caddyfile uses `{$VAR}` or `import`, since `caddy reload` cannot read that file; use `EnvironmentFile=` in the unit. In imported files a missing variable is not noticed. In Docker, set variables on the container (`-e`, `--env-file`): ones set by an entrypoint script or `--envfile` are not seen.
 - `init` installs only on Debian-family systems; only Debian 13 was tested. Caddy in Docker must already be running.
 - Tested with Caddy in Docker inside a Proxmox container reached via `ssh ... pct exec`, and with Debian's Caddy package plus Pi-hole v6 on Debian 13 (installed by hand and by `init`), reached locally and over `ssh root@`.
