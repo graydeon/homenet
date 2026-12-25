@@ -349,9 +349,17 @@ def cmd_check(a):
     sys.exit(1 if t else 0)
 
 
+def output(*cmd):
+    """What a command prints, or nothing if this machine does not have it (macOS has no ip or ss)."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        return ""
+
+
 def local_ips():
     # `ip` instead of `hostname -I`: not every hostname has -I (Arch's does not)
-    out = subprocess.run(["ip", "-o", "addr", "show"], capture_output=True, text=True).stdout
+    out = output("ip", "-o", "addr", "show")
     addrs = [(f[2], f[3].split("/")[0]) for f in map(str.split, out.splitlines())
              if len(f) > 3 and f[1] != "lo" and not f[3].startswith("fe80:")]
     return [a for fam, a in addrs if fam == "inet"] + [a for fam, a in addrs if fam == "inet6"]
@@ -361,7 +369,7 @@ def used_ports(sites):
     used = {int(s["backend"].rsplit(":", 1)[1]) for s in sites.values()
             if s["backend"] and s["backend"].startswith(DEFAULT_HOST + ":")}
     if DEFAULT_HOST in local_ips():
-        ss = subprocess.run(["ss", "-ltnH"], capture_output=True, text=True).stdout
+        ss = output("ss", "-ltnH")
         used |= {int(l.split()[3].rsplit(":", 1)[1]) for l in ss.splitlines() if l.split()}
     return used
 

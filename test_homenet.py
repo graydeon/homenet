@@ -483,6 +483,19 @@ class AddRm(unittest.TestCase):
             self.assertEqual((self.lab / "validated-in").read_text().strip(), str(self.lab))
             self.run_cli("rm", "notes")
 
+    def test_port_and_local_ips_without_ip_and_ss(self):
+        run = subprocess.run
+
+        def without(cmd, *a, **k):
+            if cmd[0] in ("ip", "ss"):
+                raise FileNotFoundError(cmd[0])
+            return run(cmd, *a, **k)
+        self.patch(hn.subprocess, "run", without)
+        self.assertEqual(hn.local_ips(), [])
+        self.assertEqual(self.run_cli("port"), (0, "8000\n", ""))
+        self.patch(hn, "local_ips", lambda: ["192.0.2.10"])
+        self.assertEqual(self.run_cli("port"), (0, "8000\n", ""))
+
     def init(self, *answers, **scripts):
         """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""
         self.patch(hn, "CONFIG", str(self.lab / "config.toml"))
