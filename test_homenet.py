@@ -171,13 +171,17 @@ class AddRm(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.start_caddy("BACKEND=from-process")
+        self.attach(lab)
+
+    def attach(self, lab):
+        """Point homenet at the stand-ins in this folder."""
         for script in ("CADDY_APPLY", "DNS_APPLY", "DNS_READ"):
             text = getattr(hn, script)
             for real, fake in (("/root/homenet-backups", "backups"), ("/run/homenet.lock", "lock"),
                                ("/etc/pihole/pihole.toml", "pihole.toml"), ("/etc/dnsmasq.d", "dnsmasq.d"), ("/proc/", "proc/")):
                 text = text.replace(real, f"{lab}/{fake}")
             self.patch(hn, script, text)
-        cfg = {**LAB, "caddy": {**LAB["caddy"], "caddyfile": str(self.caddyfile)}}
+        cfg = {**LAB, "caddy": {**LAB["caddy"], "caddyfile": f"{lab}/Caddyfile"}}
         for g in ("ZONE", "DEFAULT_HOST", "APP_PORTS", "OPEN_PORTS", "PIHOLE", "CADDY"):
             self.patch(hn, g, getattr(hn, g))
         self.patch(hn, "load_config", lambda: hn.configure(cfg))  # never the real config
@@ -412,6 +416,39 @@ class AddRm(unittest.TestCase):
         self.patch(hn, "load_config", lambda: (load(), hn.CADDY.update(docker="caddy"))[0])
         self.assertEqual(self.run_cli("add", "notes", "8080")[0], 0)
         self.assertEqual(self.seen(), ["validate from-container", "reload from-container"])
+
+    def run_with_closed_pipe(self, *args):
+        """Run homenet in its own process with stdout and stderr on a pipe nobody reads."""
+        code = (f"import sys, test_homenet as t; h = t.AddRm('test_add_then_rm'); h.attach({str(self.lab)!r}); "
+                f"sys.argv = ['homenet', *{args!r}]; t.hn.main()")
+        r, w = os.pipe()
+        os.close(r)
+        try:
+            return subprocess.run([sys.executable, "-c", code], cwd=_p.parent, stdout=w, stderr=w).returncode
+        finally:
+            os.close(w)
+
+    def test_a_closed_pipe_ends_list_quietly(self):
+        code = ("import os, sys, test_homenet as t; r, w = os.pipe(); os.close(r); os.dup2(w, 1); "
+                f"h = t.AddRm('test_add_then_rm'); h.attach({str(self.lab)!r}); sys.argv = ['homenet', 'list']; t.hn.main()")
+        r = subprocess.run([sys.executable, "-c", code], cwd=_p.parent, capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        r, w = os.pipe()
+        os.close(r)
+        r = subprocess.run([sys.executable, str(_p), "--help"], stdout=w, stderr=subprocess.PIPE, text=True)
+        os.close(w)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+    def test_a_closed_pipe_does_not_stop_add_rm_or_rollback(self):
+        before = self.state()
+        self.assertEqual(self.run_with_closed_pipe("add", "notes", "8080"), 0)
+        self.assertIn("notes", self.caddyfile.read_text())
+        self.assertIn("notes", self.hosts.read_text())
+        self.assertEqual(self.run_with_closed_pipe("rm", "notes"), 0)
+        self.assertEqual(self.state(), before)
+        self.set("code", "502")
+        self.assertEqual(self.run_with_closed_pipe("add", "notes", "8080"), 3)
+        self.assertEqual(self.state(), before)
 
     def init(self, *answers, **scripts):
         """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""

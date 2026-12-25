@@ -17,7 +17,7 @@ An `add` that fails, or whose health check fails, puts back what it changed.
 
 Config: {config}
 """
-import argparse, difflib, hashlib, ipaddress, json, os, re, shlex, shutil, subprocess, sys, tomllib
+import argparse, builtins, difflib, hashlib, ipaddress, json, os, re, shlex, shutil, subprocess, sys, tomllib
 
 CONFIG = os.path.expanduser("~/.config/homenet/config.toml")
 ZONE = ".home.arpa"
@@ -146,6 +146,16 @@ if [ -z "$(pihole-FTL --config webserver.api.pwhash)" ]; then
 fi
 '''
 CADDY_INSTALL = DEBIAN + "export DEBIAN_FRONTEND=noninteractive; apt-get update -q && apt-get install -yq caddy\n"
+
+
+def print(*args, file=None, end="\n"):
+    """Also used through a pipe: errors come after the lines that led to them, and when the reader goes away
+    (`| head`) the rest is dropped, so that an add or its rollback still runs to the end."""
+    file = file or sys.stdout
+    try:
+        builtins.print(*args, file=file, end=end, flush=True)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), file.fileno())
 
 
 def die(msg, code=1):
@@ -674,5 +684,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(line_buffering=True)  # through a pipe too, errors come after the lines that led to them
-    main()
+    try:
+        main()
+    finally:
+        print(end="")  # flush what argparse wrote for --help
