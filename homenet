@@ -17,7 +17,7 @@ An `add` that fails, or whose health check fails, puts back what it changed.
 
 Config: {config}
 """
-import argparse, difflib, hashlib, json, os, re, shlex, shutil, subprocess, sys, tomllib
+import argparse, difflib, hashlib, ipaddress, json, os, re, shlex, shutil, subprocess, sys, tomllib
 
 CONFIG = os.path.expanduser("~/.config/homenet/config.toml")
 ZONE = ".home.arpa"
@@ -137,6 +137,13 @@ mkdir -p /etc/pihole
 [ -e /etc/pihole/pihole.toml ] || printf '[dns]\nupstreams = ["1.1.1.1", "9.9.9.9"]\n[webserver]\nport = "WEBPORT"\n' > /etc/pihole/pihole.toml
 curl -fsSL https://install.pi-hole.net -o /tmp/pihole-install.sh
 bash /tmp/pihole-install.sh --unattended </dev/null
+'''
+# With a pihole.toml already there, the installer sets no web password, which leaves the admin page and API open.
+PIHOLE_PASSWORD = r'''
+if [ -z "$(pihole-FTL --config webserver.api.pwhash)" ]; then
+  pw=$(tr -dc A-Za-z0-9 </dev/urandom | head -c 16)
+  pihole setpassword "$pw" >/dev/null && echo "homenet-password $pw"
+fi
 '''
 CADDY_INSTALL = DEBIAN + "export DEBIAN_FRONTEND=noninteractive; apt-get update -q && apt-get install -yq caddy\n"
 
@@ -561,13 +568,26 @@ def ask(prompt, default=""):
     return "" if v == "-" else v
 
 
-def install(host, what, script):
+def need_root(host):
+    """An ssh that fails must not look like a host without Pi-hole or Caddy."""
+    r = sh(host, "id -u")
+    if r.returncode or r.stdout.strip() != "0":
+        how = f"`{host['run']}`" if host["run"] else "this machine's own shell"
+        why = r.stderr.strip() or (f"it runs as uid {r.stdout.strip()}" if r.stdout.strip() else f"exit {r.returncode}")
+        die(f"no root shell on {host['ip']} with {how}: {why}")
+
+
+def confirm(host, what):
     if not input(f"{what} is not on {host['ip']}. Install it now? [y/N]: ").strip().lower().startswith("y"):
         die(f"install {what} on {host['ip']} yourself, then run `homenet init` again")
+
+
+def install(host, what, script):
     print(f"installing {what} on {host['ip']} (takes a few minutes)...")
     r = sh(host, script)
     if r.returncode:
         die(f"installing {what} failed:\n{(r.stdout + r.stderr)[-2000:]}")
+    return r.stdout
 
 
 def cmd_init(a):
@@ -579,9 +599,9 @@ def cmd_init(a):
     c = {"domain": ask("local domain (not .local, mDNS owns it)", "home.arpa")}
     c["default_host"] = ask("IP of the machine your apps run on", here[0] if here else "")
     c["app_ports"] = [int(p) for p in ask("port range for `homenet port`", "8000-8099").split("-")]
-    ip = ask("Pi-hole IP")
+    ip = ask("Pi-hole IP (where it is, or where to install it)", here[0] if here else "")
     c["pihole"] = {"ip": ip, "run": ask("command that gives a root shell on the Pi-hole host (- = this machine)", run_for(ip))}
-    ip = ask("Caddy IP", ip)
+    ip = ask("Caddy IP (where it is, or where to install it)", ip)
     c["caddy"] = {"ip": ip, "run": ask("command that gives a root shell on the Caddy host",
                                         c["pihole"]["run"] if ip == c["pihole"]["ip"] else run_for(ip))}
     docker = ask("Caddy Docker container name (- = Caddy installed on the host)", "-")
@@ -589,18 +609,29 @@ def cmd_init(a):
     if docker:
         c["caddy"]["docker"] = docker
     try:
+        for ip in (c["default_host"], c["pihole"]["ip"], c["caddy"]["ip"]):
+            ipaddress.ip_address(ip)
         configure(c)
     except (KeyError, TypeError, ValueError) as e:
         die(f"bad answer: {e}")
 
+    need_root(PIHOLE)
+    need_root(CADDY)
+    todo = []  # ask about both first: the installs take minutes
     if sh(PIHOLE, "pihole-FTL --config dns.hosts").returncode:
         port = "8081o" if CADDY["ip"] == PIHOLE["ip"] else "80o,443os,[::]:80o,[::]:443os"  # Caddy needs 80 and 443 on a shared host
-        install(PIHOLE, "Pi-hole v6", PIHOLE_INSTALL.replace("WEBPORT", port))
+        todo.append((PIHOLE, "Pi-hole v6", PIHOLE_INSTALL.replace("WEBPORT", port) + PIHOLE_PASSWORD))
     if docker:
         if sh(CADDY, 'docker exec "$1" caddy version', docker).returncode:
             die(f"no Caddy in Docker container {docker!r} on {CADDY['ip']}; start it, then run `homenet init` again")
     elif sh(CADDY, "command -v caddy").returncode:
-        install(CADDY, "Caddy", CADDY_INSTALL)
+        todo.append((CADDY, "Caddy", CADDY_INSTALL))
+    for host, what, _ in todo:
+        confirm(host, what)
+    for host, what, script in todo:
+        if m := re.search(r"^homenet-password (\S+)$", install(host, what, script), re.M):
+            web = "" if port.startswith("80o") else ":8081"
+            print(f"Pi-hole admin: http://{host['ip']}{web}/admin  password: {m[1]}  (shown only now)")
     if sh(CADDY, 'test -f "$1"', CADDY["caddyfile"]).returncode:
         die(f"no Caddyfile at {CADDY['caddyfile']} on {CADDY['ip']}")
     load()
@@ -635,8 +666,13 @@ def main():
     a = p.parse_args()
     if err and a.f is not cmd_init:
         die(err)
-    a.f(a)
+    try:
+        a.f(a)
+    except EOFError:
+        print()
+        die("init asks questions; run it in a terminal")
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(line_buffering=True)  # through a pipe too, errors come after the lines that led to them
     main()

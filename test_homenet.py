@@ -3,7 +3,7 @@
 The add/rm tests run the real shell scripts against a Caddyfile and a hosts list in a temp folder,
 with fake caddy, pihole-FTL, dig and curl first on PATH. Nothing leaves this machine.
 """
-import contextlib, importlib.machinery, importlib.util, io, os, pathlib, re, sys, tempfile, unittest
+import contextlib, importlib.machinery, importlib.util, io, os, pathlib, re, subprocess, sys, tempfile, unittest
 from unittest import mock
 
 _p = pathlib.Path(__file__).with_name("homenet")
@@ -412,6 +412,65 @@ class AddRm(unittest.TestCase):
         self.patch(hn, "load_config", lambda: (load(), hn.CADDY.update(docker="caddy"))[0])
         self.assertEqual(self.run_cli("add", "notes", "8080")[0], 0)
         self.assertEqual(self.seen(), ["validate from-container", "reload from-container"])
+
+    def init(self, *answers, **scripts):
+        """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""
+        self.patch(hn, "CONFIG", str(self.lab / "config.toml"))
+        for f, body in {"id": "echo ${FAKE_UID:-0}", "pihole-FTL": '[ -e "$LAB/pihole" ] && echo "[]"', **scripts}.items():
+            (self.lab / "bin" / f).write_text("#!/bin/sh\n" + body + "\n")
+            (self.lab / "bin" / f).chmod(0o755)
+        self.patch(hn, "PIHOLE_INSTALL", 'echo pihole >> "$LAB/calls"; touch "$LAB/pihole"; echo "homenet-password s3cret"')
+        self.patch(hn, "CADDY_INSTALL", 'echo caddy >> "$LAB/calls"')
+        self.patch(hn, "local_ips", lambda: ["192.0.2.10"])
+        with mock.patch("builtins.input", side_effect=["", "", "", *answers]):
+            return self.run_cli("init")
+
+    def test_init_does_not_offer_an_install_when_the_host_cannot_be_reached(self):
+        code, out, err = self.init("192.0.2.2", "ssh root@192.0.2.2", "", "", "", "", "y", "y",
+                                   ssh="echo 'Permission denied (publickey).' >&2; exit 255")
+        self.assertEqual(code, 1)
+        self.assertIn("no root shell on 192.0.2.2 with `ssh root@192.0.2.2`: Permission denied (publickey).", err)
+        self.assertEqual(self.calls(), [])
+
+    def test_init_says_when_the_shell_is_not_root(self):
+        code, out, err = self.init("", "", "", "", "", "", "y", "y", id="echo 1000")
+        self.assertEqual(code, 1)
+        self.assertIn("no root shell on 192.0.2.10 with this machine's own shell: it runs as uid 1000", err)
+        self.assertEqual(self.calls(), [])
+
+    def test_init_refuses_an_address_that_is_not_an_ip(self):
+        code, _, err = self.init("pihole.lan", "", "", "", "", "")
+        self.assertEqual(code, 1)
+        self.assertIn("bad answer: 'pihole.lan'", err)
+
+    def test_init_shows_the_password_of_the_pihole_it_installed(self):
+        self.patch(hn.shutil, "which", lambda t: t)
+        code, out, err = self.init("", "", "", "", "", str(self.caddyfile), "y")
+        self.assertEqual((code, self.calls()), (0, ["pihole"]), err)
+        self.assertIn("Pi-hole admin: http://192.0.2.10:8081/admin  password: s3cret", out)
+        self.assertNotIn("s3cret", (self.lab / "config.toml").read_text())
+
+    def test_installed_pihole_gets_a_password_only_if_it_has_none(self):
+        for have, want in (("", True), ("$BALLOON-SHA256$x", False)):
+            self.set("pwhash", have + "\n")
+            for f, body in {"pihole-FTL": 'cat "$LAB/pwhash"', "pihole": 'echo "$1 $2" >> "$LAB/set"'}.items():
+                (self.lab / "bin" / f).write_text("#!/bin/sh\n" + body + "\n")
+                (self.lab / "bin" / f).chmod(0o755)
+            (self.lab / "set").unlink(missing_ok=True)
+            out = hn.sh({"run": ""}, hn.PIHOLE_PASSWORD).stdout
+            if want:
+                pw = re.fullmatch(r"homenet-password (\w{16})\n", out)[1]
+                self.assertEqual((self.lab / "set").read_text(), f"setpassword {pw}\n")
+            else:
+                self.assertEqual((out, (self.lab / "set").exists()), ("", False))
+
+    def test_init_without_a_terminal(self):
+        r = subprocess.run([sys.executable, str(_p), "init"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, env={**os.environ, "HOME": str(self.lab)})
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("Traceback", r.stdout)
+        # in the order it happened, also through a pipe
+        self.assertLess(r.stdout.index("Answer each question"), r.stdout.index("homenet: init asks questions"))
 
 
 if __name__ == "__main__":
