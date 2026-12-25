@@ -57,6 +57,8 @@ Don't have Pi-hole or Caddy yet? `homenet init` can install them on a Debian hos
 
 ## Install
 
+On a new Debian or Ubuntu, first `apt install python3 dnsutils curl` (with `sudo` if you are not root). Then:
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/graydeon/homenet/main/install.sh | bash
 ```
@@ -66,7 +68,9 @@ From a clone: `git clone https://github.com/graydeon/homenet && cd homenet && ./
 
 Manual install: `install -m 755 homenet ~/.local/bin/homenet` (any directory on PATH works), then `homenet init`.
 
-`init` asks where Pi-hole and Caddy live and how to reach them, checks that both answer, offers to install whichever is missing, and writes `~/.config/homenet/config.toml`. To put both on one new Debian box, run it there as root and press Enter at every question, then answer `y` to the two installs.
+`init` asks where Pi-hole and Caddy live and how to reach them, checks that both answer, offers to install whichever is missing, and writes `~/.config/homenet/config.toml`. To put both on one new Debian box, run it there as root and press Enter at every question, then answer `y` to the two installs. If it is interrupted, run it again.
+
+No app yet? `mkdir /tmp/hello && python3 -m http.server 8080 -d /tmp/hello` on that box is enough to try `homenet add notes 8080`.
 
 If `init` installs Pi-hole, it uses the installer from `install.pi-hole.net` and prints the admin page's address and password once; `pihole setpassword` on that host changes it. **homenet v0.2.1 and older set no password**, so anyone on your network could change that Pi-hole's settings: if one of those installed yours, run `pihole setpassword` there now.
 
