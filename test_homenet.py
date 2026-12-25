@@ -565,6 +565,15 @@ class AddRm(unittest.TestCase):
         self.assertIn("nas1", names)
         self.assertEqual((names["h.home.arpa"][0], names["j.home.arpa"][0]), ("cname:vault.home.arpa", "192.0.2.7"))
 
+    def test_caddyfile_with_windows_line_endings(self):
+        windows = CADDY.replace("\n", "\r\n").encode()
+        self.caddyfile.write_bytes(windows)
+        self.assertEqual(self.run_cli("add", "notes", "8080")[0], 0)
+        self.assertTrue(self.caddyfile.read_bytes().startswith(windows.rstrip()))
+        self.caddyfile.write_bytes(self.caddyfile.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+        self.assertEqual(self.run_cli("rm", "notes")[0], 0)
+        self.assertNotIn(b"notes", self.caddyfile.read_bytes())
+
     def init(self, *answers, **scripts):
         """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""
         self.patch(hn, "CONFIG", str(self.lab / "config.toml"))

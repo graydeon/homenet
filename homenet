@@ -167,7 +167,9 @@ def die(msg, code=1):
 def sh(host, script, *args):
     """Run script as root through the host's `run` prefix. The script goes on stdin, so no quoting crosses ssh."""
     body = "{\nset -- " + " ".join(map(shlex.quote, args)) + "\n" + script + "\n}\n"
-    return subprocess.run(shlex.split(host["run"]) + ["sh", "-s"], input=body, capture_output=True, text=True)
+    r = subprocess.run(shlex.split(host["run"]) + ["sh", "-s"], input=body.encode(), capture_output=True)
+    r.stdout, r.stderr = r.stdout.decode(), r.stderr.decode(errors="replace")  # text=True would turn \r\n into \n
+    return r
 
 
 def sh_ok(host, script, *args):
@@ -291,7 +293,7 @@ def block(name, backend):
 
 
 def block_re(name):
-    return re.compile(rf"\n?# homenet:begin {re.escape(name)}\n.*?# homenet:end {re.escape(name)}(?:\n|\Z)", re.S)
+    return re.compile(rf"\n?# homenet:begin {re.escape(name)}\r?\n.*?# homenet:end {re.escape(name)}(?:\r?\n|\Z)", re.S)
 
 
 # ---- live state --------------------------------------------------------------
