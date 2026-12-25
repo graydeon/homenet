@@ -35,9 +35,10 @@ BACKUP = ('mkdir -p /root/homenet-backups && cp -p "$F" "/root/homenet-backups/$
 CADDY_ENV = r'''
 refuse() { echo "$1; Caddyfile not changed" >&2; exit 1; }
 if [ -n "$C" ]; then
-  in_env() { docker exec -i "$C" "$@"; }; bin=caddy; conf=/etc/caddy/Caddyfile
+  in_env() { docker exec -i -w /etc/caddy "$C" "$@"; }; bin=caddy; conf=/etc/caddy/Caddyfile
 else
   bin=$(command -v caddy) || refuse "caddy is not on PATH"
+  cd "$(dirname "$F")"; F=$PWD/$(basename "$F")  # a relative import starts from here when validate reads stdin
   conf=$F; pids=; pid=; unit=
   for p in /proc/[0-9]*; do  # same pid namespace: not a Caddy inside a container
     [ "$(cat "$p/comm" 2>/dev/null)" = caddy ] && [ "$(readlink "$p/ns/pid")" = "$(readlink /proc/self/ns/pid)" ] || continue
@@ -70,7 +71,7 @@ else
       while IFS= read -r p; do [ -z "$p" ] || set -- "--property=$p" "$@"; done <<EOF
 $props
 EOF
-      systemd-run --quiet --collect --wait --pipe "$@"
+      systemd-run --quiet --collect --wait --pipe --same-dir "$@"
     }
   else
     # Started by hand, or by a wrapper: copy the environment and user of the process itself.

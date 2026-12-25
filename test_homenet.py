@@ -123,7 +123,7 @@ FAKES = {
     # logs every call; `reload` fails while the file reload-fails exists and the Caddyfile has the new site
     "caddy": """echo "caddy $1" >> "$LAB/calls"
 echo "$1 $BACKEND" >> "$LAB/seen"
-if [ "$1" = validate ]; then cat >/dev/null; [ -e "$LAB/validate-fails" ] || exit 0; echo "bad upstream $BACKEND" >&2; exit 1; fi
+if [ "$1" = validate ]; then pwd > "$LAB/validated-in"; cat >/dev/null; [ -e "$LAB/validate-fails" ] || exit 0; echo "bad upstream $BACKEND" >&2; exit 1; fi
 ! { [ -e "$LAB/reload-fails" ] && grep -q notes "$LAB/Caddyfile"; }""",
     "pihole-FTL": """if [ $# -eq 2 ]; then cat "$LAB/hosts"; exit; fi
 echo "pihole write" >> "$LAB/calls"
@@ -140,8 +140,9 @@ cat "$LAB/code" """,
     "systemctl": """[ -e "$LAB/unit" ] || exit 1
 case "$*" in *MainPID*) echo 77;; *ExecStart*) cat "$LAB/execstart";; *) cat "$LAB/unit";; esac""",
     # like the real one: starts from an empty environment, and later properties win
-    "systemd-run": """env="LAB=$LAB PATH=$PATH"
+    "systemd-run": """env="LAB=$LAB PATH=$PATH"; dir=$PWD; cd /
 while :; do case $1 in
+  --same-dir) cd "$dir";;
   --property=Environment=*) env="$env ${1#*=*=}";;
   --property=EnvironmentFile=-*) ;;
   --property=EnvironmentFile=*) env="$env $(cat "${1#*=*=}")" || exit 1;;
@@ -410,12 +411,13 @@ class AddRm(unittest.TestCase):
         self.assertIn("bad upstream {$BACKEND}", self.assert_rolled_back(self.state(), 1))
 
     def test_docker_runs_caddy_in_the_container(self):
-        (self.lab / "bin/docker").write_text('#!/bin/sh\nshift 3; BACKEND=from-container exec "$@"\n')
+        (self.lab / "bin/docker").write_text('#!/bin/sh\necho "$*" >> "$LAB/docker"; shift 5; BACKEND=from-container exec "$@"\n')
         (self.lab / "bin/docker").chmod(0o755)
         load = hn.load_config
         self.patch(hn, "load_config", lambda: (load(), hn.CADDY.update(docker="caddy"))[0])
         self.assertEqual(self.run_cli("add", "notes", "8080")[0], 0)
         self.assertEqual(self.seen(), ["validate from-container", "reload from-container"])
+        self.assertIn("exec -i -w /etc/caddy caddy caddy validate", (self.lab / "docker").read_text())
 
     def run_with_closed_pipe(self, *args):
         """Run homenet in its own process with stdout and stderr on a pipe nobody reads."""
@@ -471,6 +473,15 @@ class AddRm(unittest.TestCase):
         self.hosts.write_text(moved)
         self.assertEqual(self.run_cli("rm", "notes")[0], 0)
         self.assertEqual(self.state(), (CADDY, f"{by_hand} ]\n"))
+
+    def test_validates_in_the_folder_of_the_caddyfile(self):
+        """Caddy looks for `import extra.caddy` in its working directory when the Caddyfile comes on stdin."""
+        for start in (lambda: None, lambda: self.start_unit("Environment=BACKEND=from-unit\n")):
+            start()
+            self.set("validated-in")
+            self.assertEqual(self.run_cli("add", "notes", "8080")[0], 0)
+            self.assertEqual((self.lab / "validated-in").read_text().strip(), str(self.lab))
+            self.run_cli("rm", "notes")
 
     def init(self, *answers, **scripts):
         """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""
