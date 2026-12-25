@@ -263,10 +263,8 @@ def parse_dns(out):
 
 def parse_caddy(text):
     """Return {name: {"backend": first upstream or None, "managed": bool}} for sites in the zone."""
-    sites, managed, depth, cur = {}, set(), 0, []
+    sites, depth, cur = {}, 0, []
     for line in text.splitlines():
-        if m := re.match(r"\s*# homenet:begin (\S+)", line):
-            managed.add(m[1])
         code = re.sub(r"(^|\s)#.*", "", line).strip()
         if depth == 0 and code.endswith("{"):
             cur = [a.strip().split("://")[-1].rsplit(":", 1)[0] for a in code[:-1].lower().split(",")]
@@ -281,8 +279,8 @@ def parse_caddy(text):
         depth += code.count("{") - code.count("}")
         if depth <= 0:
             depth, cur = 0, []
-    for n in managed & sites.keys():
-        sites[n]["managed"] = True
+    for n in sites:
+        sites[n]["managed"] = bool(block_re(n).search(text))
     return sites
 
 
@@ -292,7 +290,7 @@ def block(name, backend):
 
 
 def block_re(name):
-    return re.compile(rf"\n?# homenet:begin {re.escape(name)}\n.*?# homenet:end {re.escape(name)}\n", re.S)
+    return re.compile(rf"\n?# homenet:begin {re.escape(name)}\n.*?# homenet:end {re.escape(name)}(?:\n|\Z)", re.S)
 
 
 # ---- live state --------------------------------------------------------------

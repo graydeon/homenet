@@ -536,6 +536,23 @@ class AddRm(unittest.TestCase):
         for i in range(10):
             self.assertEqual((caddy.count(f"begin app{i}."), hosts.count(f" app{i}.")), (1, 1))
 
+    def test_caddyfile_without_a_last_newline(self):
+        self.run_cli("add", "notes", "8080")
+        self.caddyfile.write_text(self.caddyfile.read_text().rstrip("\n"))
+        self.assertEqual(self.run_cli("add", "notes", "8081", "--replace")[0], 0)
+        self.caddyfile.write_text(self.caddyfile.read_text().rstrip("\n"))
+        self.assertEqual(self.run_cli("rm", "notes")[0], 0)
+        self.assertEqual(self.caddyfile.read_text(), CADDY)
+
+    def test_a_site_whose_end_marker_is_gone_is_left_alone(self):
+        self.run_cli("add", "notes", "8080")
+        self.caddyfile.write_text(self.caddyfile.read_text().replace("# homenet:end notes.home.arpa\n", ""))
+        before = self.state()
+        for args in (("rm", "notes"), ("add", "notes", "8080")):
+            code, _, err = self.run_cli(*args)
+            self.assertEqual((code, self.state()), (1, before))
+            self.assertIn("notes.home.arpa", err)
+
     def init(self, *answers, **scripts):
         """Run `homenet init` with these answers after domain, app host and port range. Pi-hole and Caddy are not there."""
         self.patch(hn, "CONFIG", str(self.lab / "config.toml"))
