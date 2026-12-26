@@ -5,9 +5,7 @@
 
 It is for people who already run Pi-hole v6 and Caddy at home, start small web apps on ports, and are tired of adding each name in two places. If your apps are Docker containers with labels, or one wildcard DNS record is enough for you, [you may not need it](#similar-tools).
 
-![Terminal and browser: homenet add notes 8080 runs, then https://notes.home.arpa opens](assets/demo.gif)
-
-*Pi-hole v6 and Caddy on one Debian 13 box, not sped up. This browser already trusts Caddy's certificate authority.*
+![A house whose windows turn from port numbers into names: notes, photos, music, wiki, films, recipes](assets/homenet.gif)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/graydeon/homenet/main/install.sh | bash
