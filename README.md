@@ -30,8 +30,8 @@ The `192.0.2.x` addresses here are documentation placeholders (RFC 5737). `home.
 ```
 $ homenet add notes 8080
 caddy: notes.home.arpa -> 192.0.2.10:8080 (added)
-dns:   notes.home.arpa -> 192.0.2.10 (added)
-check: dns notes.home.arpa -> 192.0.2.10 ok
+dns:   notes.home.arpa -> 192.0.2.3 (added)
+check: dns notes.home.arpa -> 192.0.2.3 ok
 check: https notes.home.arpa -> 502 (tls trusted) backend not answering
 homenet: add failed, rolling back notes.home.arpa
 homenet: rolled back; notes.home.arpa is as it was before this add
